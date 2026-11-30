@@ -194,7 +194,7 @@ cd web && npm ci && npm run build && cd ..
 dotnet publish src/Portaria.Portal -c Release -o /opt/portaria/portal
 ```
 
-Variáveis de ambiente (nunca versionar segredos):
+Variáveis de ambiente (nunca versionar segredos; `Push__Subject` precisa ser um e-mail real, porque o push do iPhone recusa `localhost`):
 
 ```
 ASPNETCORE_URLS=http://127.0.0.1:5080
@@ -205,7 +205,7 @@ Bridge__ApiKey=<chave longa aleatória, a mesma da Ponte>
 Seed__AdminUsername=admin
 Seed__AdminPassword=<senha inicial — troque no primeiro acesso>
 Portal__BuildingName=Edifício Central Médico
-Push__Subject=mailto:ti@seupredio.com.br      # e-mail real: o push do iPhone recusa localhost
+Push__Subject=mailto:ti@seupredio.com.br
 ```
 
 As migrações do PostgreSQL rodam sozinhas na partida. Proxy reverso (nginx ou Caddy) na frente,
