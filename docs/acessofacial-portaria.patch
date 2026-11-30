@@ -1,0 +1,256 @@
+From 7f4b90f08dbb58013945512f45da4d68fb5cd3c7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 30 Nov 2026 09:38:12 -0300
+Subject: [PATCH] Visitante com face e validade para o sistema Portaria
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Novo endpoint api/portaria/visitors (criar, status, revogar) usado pela Ponte
+do repositório Portaria. UserSyncService passa a cadastrar a face quando o
+visitante tem foto (antes, visitante era sempre sem face/QR).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YNgWz7LVzjGkFymh4yYJbg
+---
+ .../Controllers/PortariaVisitorsController.cs | 204 ++++++++++++++++++
+ .../Services/UserSyncService.cs               |   5 +-
+ 2 files changed, 207 insertions(+), 2 deletions(-)
+ create mode 100644 HospitalAccess.Api/Controllers/PortariaVisitorsController.cs
+
+diff --git a/HospitalAccess.Api/Controllers/PortariaVisitorsController.cs b/HospitalAccess.Api/Controllers/PortariaVisitorsController.cs
+new file mode 100644
+index 0000000..1f57f15
+--- /dev/null
++++ b/HospitalAccess.Api/Controllers/PortariaVisitorsController.cs
+@@ -0,0 +1,204 @@
++using HospitalAccess.Api.Services;
++using HospitalAccess.Domain.Entities;
++using HospitalAccess.Domain.Enums;
++using HospitalAccess.Gateway.Imaging;
++using HospitalAccess.Infrastructure.Persistence;
++using Microsoft.AspNetCore.Authorization;
++using Microsoft.AspNetCore.Mvc;
++using Microsoft.EntityFrameworkCore;
++
++namespace HospitalAccess.Api.Controllers;
++
++// Name anulável pelo mesmo motivo do CreateUserRequest: quem responde é o PersonNameRules, em português.
++public record CreatePortariaVisitorRequest(
++    string? Name, DateTime ValidUntil, Guid[]? ControllerIds = null,
++    string? Document = null, string? Phone = null, string? Notes = null);
++
++/// <summary>
++/// Visitante com FACE e validade — usado pela Ponte do sistema Portaria (repo joaoptc2/Portaria).
++///
++/// <para>
++/// Diferente do visitante de leito (<see cref="VisitorsController"/>), que fica em UMA porta e
++/// abre por QR: aqui a pessoa é cadastrada com a foto em uma ou mais portas (normalmente as
++/// catracas do térreo) e com <c>ValidUntil</c>, que vai ao aparelho como validade nativa
++/// (<c>Person.Expiry</c>) — o controlador barra sozinho depois do vencimento, mesmo offline — e o
++/// <c>VisitorExpirationJob</c> remove o cadastro do aparelho ao vencer, como já faz com os demais
++/// visitantes.
++/// </para>
++///
++/// <para>
++/// Em rota própria para não mexer no contrato das telas existentes. Quem chama é a Ponte, com um
++/// usuário de sistema do papel <c>Reception</c> (ou superior).
++/// </para>
++/// </summary>
++[ApiController]
++[Route("api/portaria/visitors")]
++[Authorize(Roles = "Admin,Operator,Reception")]
++public class PortariaVisitorsController : ControllerBase
++{
++    private readonly AccessDbContext _db;
++    private readonly IUserSyncQueue _syncQueue;
++
++    public PortariaVisitorsController(AccessDbContext db, IUserSyncQueue syncQueue)
++    {
++        _db = db;
++        _syncQueue = syncQueue;
++    }
++
++    /// <summary>Portas disponíveis (para a Ponte validar a configuração de catracas na partida).</summary>
++    [HttpGet("controllers")]
++    public async Task<IActionResult> Controllers(CancellationToken ct) =>
++        Ok(await _db.Controllers.OrderBy(c => c.Name).Select(c => new { c.Id, c.Name }).ToListAsync(ct));
++
++    /// <summary>Cria o visitante com foto (JPEG/PNG/WebP) e enfileira a sincronização.</summary>
++    [HttpPost]
++    [RequestSizeLimit(10 * 1024 * 1024)]
++    public async Task<IActionResult> Create(
++        [FromForm] CreatePortariaVisitorRequest request, [FromForm] IFormFile? facePhoto, CancellationToken ct)
++    {
++        if (facePhoto is null || facePhoto.Length == 0)
++            return BadRequest("facePhoto é obrigatório.");
++
++        var validUntil = ToUtc(request.ValidUntil);
++        if (validUntil <= DateTime.UtcNow)
++            return BadRequest("ValidUntil deve ser no futuro.");
++
++        if (!PersonNameRules.TryNormalize(request.Name, "O nome", out var name, out var nameError))
++            return BadRequest(nameError);
++
++        var controllerIds = (request.ControllerIds ?? []).Distinct().ToList();
++        if (controllerIds.Count == 0)
++            return BadRequest("Informe ao menos uma porta (catraca).");
++        foreach (var controllerId in controllerIds)
++        {
++            if (!await _db.Controllers.AnyAsync(c => c.Id == controllerId, ct))
++                return BadRequest($"Controlador {controllerId} não existe.");
++        }
++
++        await using var ms = new MemoryStream();
++        await facePhoto.CopyToAsync(ms, ct);
++        var photo = ms.ToArray();
++        if (!FacePhotoValidator.TryValidate(photo, out var photoError))
++            return BadRequest(photoError);
++
++        var visitor = new User
++        {
++            UserCode = await NextUserCodeAsync(ct),
++            Name = name,
++            Type = UserType.Visitor,
++            ValidFrom = DateTime.UtcNow,
++            ValidUntil = validUntil,
++            FacePhoto = photo,
++            Document = NullIfBlank(request.Document),
++            Phone = NullIfBlank(request.Phone),
++            Notes = NullIfBlank(request.Notes),
++            CreatedByUsername = User.Identity?.Name,
++        };
++        foreach (var controllerId in controllerIds)
++            visitor.Permissions.Add(new AccessPermission { ControllerId = controllerId, TimeGroup = TimeGroupAllocation.ReservedUnrestricted });
++
++        _db.Users.Add(visitor);
++        UserAuditLogger.Record(_db, visitor, "Criado (Portaria)", User.Identity?.Name);
++        await _db.SaveChangesAsync(ct);
++
++        _syncQueue.EnqueueSync(visitor.Id);
++
++        return CreatedAtAction(nameof(Status), new { id = visitor.Id }, new { visitor.Id, visitor.UserCode });
++    }
++
++    /// <summary>
++    /// Situação do cadastro em cada porta. <c>overall</c>: <c>synced</c> (todas as portas ok),
++    /// <c>failed</c> (alguma em quarentena — falha permanente, ex.: foto sem rosto), <c>revoked</c>
++    /// ou <c>pending</c>.
++    /// </summary>
++    [HttpGet("{id:guid}/status")]
++    public async Task<IActionResult> Status(Guid id, CancellationToken ct)
++    {
++        var visitor = await _db.Users.AsNoTracking()
++            .Include(u => u.Permissions)
++            .FirstOrDefaultAsync(u => u.Id == id && u.Type == UserType.Visitor, ct);
++        if (visitor is null) return NotFound();
++
++        var statuses = await _db.SyncStatuses.AsNoTracking()
++            .Where(s => s.UserId == id)
++            .Select(s => new { s.ControllerId, State = s.State.ToString(), s.LastError, s.NextRetryAtUtc })
++            .ToListAsync(ct);
++
++        var desired = visitor.Permissions.Select(p => p.ControllerId).ToHashSet();
++        string overall;
++        if (visitor.RevokedAtUtc is not null) overall = "revoked";
++        else if (statuses.Any(s => s.State == nameof(SyncState.Failed) && s.NextRetryAtUtc is null)) overall = "failed";
++        else if (desired.Count > 0 && desired.All(c => statuses.Any(s => s.ControllerId == c && s.State == nameof(SyncState.Synced))))
++            overall = "synced";
++        else overall = "pending";
++
++        return Ok(new
++        {
++            visitor.Id,
++            visitor.UserCode,
++            Overall = overall,
++            visitor.ValidUntil,
++            visitor.RevokedAtUtc,
++            Controllers = statuses,
++        });
++    }
++
++    /// <summary>
++    /// Passagens liberadas deste visitante (mais recentes primeiro). A Ponte usa para avisar a
++    /// portaria e o consultório de que a pessoa entrou. Rota própria porque o /api/accesslog é
++    /// restrito a Admin/Operator e a Ponte roda como Reception.
++    /// </summary>
++    [HttpGet("{id:guid}/entries")]
++    public async Task<IActionResult> Entries(Guid id, CancellationToken ct)
++    {
++        var visitor = await _db.Users.AsNoTracking()
++            .Where(u => u.Id == id && u.Type == UserType.Visitor)
++            .Select(u => new { u.UserCode, u.ValidFrom })
++            .FirstOrDefaultAsync(ct);
++        if (visitor is null) return NotFound();
++
++        var since = visitor.ValidFrom ?? DateTime.UtcNow.AddDays(-1);
++        var entries = await _db.AccessLogs.AsNoTracking()
++            .Where(l => l.UserCode == visitor.UserCode && l.Granted && l.TimestampUtc >= since)
++            .OrderByDescending(l => l.TimestampUtc)
++            .Take(20)
++            .Select(l => new { l.TimestampUtc, l.ControllerId, l.ControllerName })
++            .ToListAsync(ct);
++        return Ok(entries);
++    }
++
++    /// <summary>Cancela o acesso (consultório cancelou o pré-cadastro): revoga e remove dos aparelhos.</summary>
++    [HttpDelete("{id:guid}")]
++    public async Task<IActionResult> Revoke(Guid id, CancellationToken ct)
++    {
++        var visitor = await _db.Users.FirstOrDefaultAsync(u => u.Id == id && u.Type == UserType.Visitor, ct);
++        if (visitor is null) return NotFound();
++        if (visitor.RevokedAtUtc is null)
++        {
++            visitor.RevokedAtUtc = DateTime.UtcNow;
++            visitor.RevokedByUsername = User.Identity?.Name;
++            UserAuditLogger.Record(_db, visitor, "Revogado (Portaria)", User.Identity?.Name);
++            await _db.SaveChangesAsync(ct);
++        }
++        // SyncUserAsync de um revogado executa a revogação nos aparelhos (com retry).
++        _syncQueue.EnqueueSync(visitor.Id);
++        return NoContent();
++    }
++
++    private static DateTime ToUtc(DateTime value) => value.Kind switch
++    {
++        DateTimeKind.Utc => value,
++        DateTimeKind.Local => value.ToUniversalTime(),
++        _ => DateTime.SpecifyKind(value, DateTimeKind.Utc),
++    };
++
++    private static string? NullIfBlank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
++
++    private async Task<uint> NextUserCodeAsync(CancellationToken ct)
++    {
++        var next = await _db.Database
++            .SqlQueryRaw<long>($"SELECT nextval('{AccessDbContext.UserCodeSequence}') AS \"Value\"")
++            .SingleAsync(ct);
++        return (uint)next;
++    }
++}
+diff --git a/HospitalAccess.Api/Services/UserSyncService.cs b/HospitalAccess.Api/Services/UserSyncService.cs
+index 40a4fae..61a8e67 100644
+--- a/HospitalAccess.Api/Services/UserSyncService.cs
++++ b/HospitalAccess.Api/Services/UserSyncService.cs
+@@ -196,7 +196,8 @@ public sealed class UserSyncService : IUserSyncService
+         // para o mesmo instante, como a versão anterior fazia, juntava os usuários em rajada. Não
+         // conta como falha do usuário: o backoff dele (RetryCount) não anda.
+         var circuitOpenUntil = _gateway.GetCircuitOpenUntilUtc(controllerId);
+-        var cadastroPesado = user.Type != UserType.Visitor;
++        // Visitante COM face (sistema Portaria) é upload de foto — tão pesado quanto o permanente.
++        var cadastroPesado = user.Type != UserType.Visitor || user.FacePhoto is not null;
+         var semResposta = false;
+         if (circuitOpenUntil is null && cadastroPesado && !_gateway.IsControllerHealthy(controllerId)
+             && !await _gateway.ProbeControllerAsync(controller, ct))
+@@ -234,7 +235,7 @@ public sealed class UserSyncService : IUserSyncService
+ 
+         try
+         {
+-            if (user.Type == UserType.Visitor)
++            if (user.Type == UserType.Visitor && user.FacePhoto is null)
+             {
+                 // Visitante: pessoa sem face, com validade nativa (Person.Expiry) — o controlador
+                 // valida o vencimento offline; o QR carrega o código.
+-- 
+2.43.0
+

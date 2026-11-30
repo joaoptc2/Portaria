@@ -1,0 +1,12 @@
+bin/
+obj/
+*.db
+*.db-shm
+*.db-wal
+node_modules/
+web/dist/
+src/Portaria.Portal/wwwroot/
+.vs/
+.idea/
+*.user
+appsettings.Production.json

@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Portaria.Bridge/Portaria.Bridge.csproj" />
+    <Project Path="src/Portaria.Portal/Portaria.Portal.csproj" />
+    <Project Path="src/Portaria.Shared/Portaria.Shared.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Portaria.Tests/Portaria.Tests.csproj" />
+  </Folder>
+</Solution>
