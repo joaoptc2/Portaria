@@ -2,7 +2,9 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.Options;
+using Portaria.Shared;
 
 namespace Portaria.Bridge;
 
@@ -11,7 +13,6 @@ public sealed class AcessoFacialRejectedException(string message) : Exception(me
 
 public sealed record RemoteVisitorStatus(string Overall, string? Error);
 public sealed record RemoteEntry(DateTime TimestampUtc, Guid ControllerId, string? ControllerName);
-public sealed record RemoteController(Guid Id, string Name);
 
 public interface IAcessoFacial
 {
@@ -20,7 +21,14 @@ public interface IAcessoFacial
     Task<RemoteVisitorStatus?> GetStatusAsync(Guid visitorId, CancellationToken ct);
     Task<IReadOnlyList<RemoteEntry>> GetEntriesAsync(Guid visitorId, CancellationToken ct);
     Task RevokeAsync(Guid visitorId, CancellationToken ct);
-    Task<IReadOnlyList<RemoteController>> ListControllersAsync(CancellationToken ct);
+    /// <summary>Troca as leitoras em que o visitante tem face (regras de entrada/saída).</summary>
+    Task SetVisitorControllersAsync(Guid visitorId, IReadOnlyList<Guid> controllerIds, CancellationToken ct);
+
+    // Gestão das leitoras (tela de Catracas do Portal). Exige usuário Operator/Admin no AcessoFacial.
+    Task<IReadOnlyList<RemoteTurnstile>> ListTurnstilesAsync(CancellationToken ct);
+    Task<RemoteTurnstile> SaveTurnstileAsync(SaveTurnstileRequest request, CancellationToken ct);
+    Task DeleteTurnstileAsync(Guid id, CancellationToken ct);
+    Task<string> TestTurnstileAsync(Guid id, CancellationToken ct);
 }
 
 /// <summary>
@@ -86,11 +94,107 @@ public sealed class AcessoFacialClient(HttpClient http, IOptions<AcessoFacialSet
         response.EnsureSuccessStatusCode();
     }
 
-    public async Task<IReadOnlyList<RemoteController>> ListControllersAsync(CancellationToken ct)
+    public async Task SetVisitorControllersAsync(Guid visitorId, IReadOnlyList<Guid> controllerIds, CancellationToken ct)
     {
-        using var response = await SendAsync(() => new HttpRequestMessage(HttpMethod.Get, "api/portaria/visitors/controllers"), ct);
+        using var response = await SendAsync(() => new HttpRequestMessage(HttpMethod.Put, $"api/portaria/visitors/{visitorId}/controllers")
+        {
+            Content = JsonContent.Create(new { controllerIds }, options: Json),
+        }, ct);
+        if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Conflict) return; // já revogado: nada a fazer
+        if (response.StatusCode == HttpStatusCode.BadRequest)
+            throw new AcessoFacialRejectedException(await ReadErrorAsync(response, ct));
         response.EnsureSuccessStatusCode();
-        return await response.Content.ReadFromJsonAsync<List<RemoteController>>(Json, ct) ?? [];
+    }
+
+    public async Task<IReadOnlyList<RemoteTurnstile>> ListTurnstilesAsync(CancellationToken ct)
+    {
+        using var list = await SendAsync(() => new HttpRequestMessage(HttpMethod.Get, "api/controllers"), ct);
+        await EnsureOkAsync(list, ct);
+        var controllers = await list.Content.ReadFromJsonAsync<List<ControllerDto>>(Json, ct) ?? [];
+
+        using var status = await SendAsync(() => new HttpRequestMessage(HttpMethod.Get, "api/controllers/status"), ct);
+        var byId = new Dictionary<Guid, ControllerStatusRow>();
+        if (status.IsSuccessStatusCode)
+        {
+            var panel = await status.Content.ReadFromJsonAsync<StatusPanelDto>(Json, ct);
+            foreach (var row in panel?.Controllers ?? []) byId[row.Id] = row;
+        }
+        return controllers.Select(c =>
+        {
+            byId.TryGetValue(c.Id, out var st);
+            return new RemoteTurnstile(c.Id, c.Name, c.IpAddress, c.Port, c.SerialNumber,
+                st?.Online ?? false, st?.LastSeenUtc, st?.LastReachError);
+        }).ToList();
+    }
+
+    public async Task<RemoteTurnstile> SaveTurnstileAsync(SaveTurnstileRequest r, CancellationToken ct)
+    {
+        Guid id;
+        if (r.Id is null)
+        {
+            using var created = await SendAsync(() => new HttpRequestMessage(HttpMethod.Post, "api/controllers")
+            {
+                Content = JsonContent.Create(new
+                {
+                    name = r.Name, ipAddress = r.IpAddress, serialNumber = r.SerialNumber, port = r.Port,
+                    communicationPassword = string.IsNullOrEmpty(r.Password) ? null : r.Password,
+                }, options: Json),
+            }, ct);
+            await EnsureOkAsync(created, ct);
+            id = (await created.Content.ReadFromJsonAsync<CreatedDto>(Json, ct))!.Id;
+        }
+        else
+        {
+            // O PUT do AcessoFacial pede o cadastro inteiro: lê o atual, troca só o que o Portal edita.
+            id = r.Id.Value;
+            using var current = await SendAsync(() => new HttpRequestMessage(HttpMethod.Get, $"api/controllers/{id}"), ct);
+            if (current.StatusCode == HttpStatusCode.NotFound)
+                throw new AcessoFacialRejectedException("Essa leitora não existe mais no AcessoFacial.");
+            await EnsureOkAsync(current, ct);
+            var body = (await current.Content.ReadFromJsonAsync<JsonObject>(Json, ct))!;
+            body["name"] = r.Name;
+            body["ipAddress"] = r.IpAddress;
+            body["port"] = r.Port;
+            body["serialNumber"] = r.SerialNumber;
+            body["communicationPassword"] = string.IsNullOrEmpty(r.Password) ? null : r.Password;
+            using var updated = await SendAsync(() => new HttpRequestMessage(HttpMethod.Put, $"api/controllers/{id}")
+            {
+                Content = JsonContent.Create(body, options: Json),
+            }, ct);
+            await EnsureOkAsync(updated, ct);
+        }
+        return (await ListTurnstilesAsync(ct)).FirstOrDefault(t => t.Id == id)
+               ?? new RemoteTurnstile(id, r.Name, r.IpAddress, r.Port, r.SerialNumber, false, null, null);
+    }
+
+    public async Task DeleteTurnstileAsync(Guid id, CancellationToken ct)
+    {
+        using var response = await SendAsync(() => new HttpRequestMessage(HttpMethod.Delete, $"api/controllers/{id}"), ct);
+        if (response.StatusCode == HttpStatusCode.NotFound) return;
+        await EnsureOkAsync(response, ct);
+    }
+
+    public async Task<string> TestTurnstileAsync(Guid id, CancellationToken ct)
+    {
+        using var response = await SendAsync(() => new HttpRequestMessage(HttpMethod.Post, $"api/controllers/{id}/test-connection"), ct);
+        if ((int)response.StatusCode == 502)
+            throw new AcessoFacialRejectedException("A leitora não respondeu: " + await ReadErrorAsync(response, ct));
+        await EnsureOkAsync(response, ct);
+        var result = await response.Content.ReadFromJsonAsync<TestDto>(Json, ct);
+        return result is { MatchesRegistered: true }
+            ? $"Leitora respondeu. Número de série confere ({result.ReportedSerialNumber})."
+            : $"Leitora respondeu, mas informou o número de série {result?.ReportedSerialNumber}, diferente do cadastrado.";
+    }
+
+    /// <summary>Erro 4xx do AcessoFacial vira mensagem para a tela; 401/403 = usuário da Ponte sem perfil Operator.</summary>
+    private static async Task EnsureOkAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        if (response.IsSuccessStatusCode) return;
+        if (response.StatusCode == HttpStatusCode.Forbidden)
+            throw new AcessoFacialRejectedException("O usuário da Ponte no AcessoFacial não tem permissão para gerenciar leitoras (precisa do perfil Operator ou Admin).");
+        if ((int)response.StatusCode is >= 400 and < 500)
+            throw new AcessoFacialRejectedException(await ReadErrorAsync(response, ct));
+        response.EnsureSuccessStatusCode();
     }
 
     private async Task<HttpResponseMessage> SendAsync(Func<HttpRequestMessage> build, CancellationToken ct)
@@ -147,4 +251,8 @@ public sealed class AcessoFacialClient(HttpClient http, IOptions<AcessoFacialSet
     private sealed record CreatedDto(Guid Id);
     private sealed record StatusDto(string? Overall, List<ControllerStatusDto>? Controllers);
     private sealed record ControllerStatusDto(Guid ControllerId, string? State, string? LastError);
+    private sealed record ControllerDto(Guid Id, string Name, string IpAddress, int Port, string SerialNumber);
+    private sealed record StatusPanelDto(List<ControllerStatusRow>? Controllers);
+    private sealed record ControllerStatusRow(Guid Id, bool Online, DateTime? LastSeenUtc, string? LastReachError);
+    private sealed record TestDto(string? ReportedSerialNumber, bool MatchesRegistered);
 }

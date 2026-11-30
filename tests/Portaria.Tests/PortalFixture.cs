@@ -57,6 +57,25 @@ internal static class ServiceCollectionExt
 public sealed class Scenario : IAsyncDisposable
 {
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    public static readonly Guid EntryReader = Guid.Parse("11111111-1111-1111-1111-111111111111");
+    public static readonly Guid ExitReader = Guid.Parse("22222222-2222-2222-2222-222222222222");
+    private static int _cpfSeed = 100000000;
+
+    /// <summary>Gera um CPF válido diferente a cada chamada.</summary>
+    public static string NewCpf()
+    {
+        var baseDigits = Interlocked.Increment(ref _cpfSeed).ToString("D9");
+        int Check(string d)
+        {
+            var sum = 0;
+            for (var i = 0; i < d.Length; i++) sum += (d[i] - '0') * (d.Length + 1 - i);
+            var rest = sum % 11;
+            return rest < 2 ? 0 : 11 - rest;
+        }
+        var d1 = Check(baseDigits);
+        var d2 = Check(baseDigits + d1);
+        return $"{baseDigits}{d1}{d2}";
+    }
 
     public PortalFactory Factory { get; } = new();
     public HttpClient Admin { get; private set; } = null!;
@@ -75,6 +94,13 @@ public sealed class Scenario : IAsyncDisposable
         await s.CreateUserAsync("portaria1", "Recepção Térreo", "Portaria", null);
         await s.CreateUserAsync("sorriso", "Ana (Sorriso)", "Consultorio", s.A.Id);
         await s.CreateUserAsync("dermato", "Bia (Dermato)", "Consultorio", s.B.Id);
+        // Uma leitora de entrada e uma de saída (como no térreo do prédio).
+        await s.Factory.WithDbAsync(async db =>
+        {
+            db.Turnstiles.Add(new global::Portaria.Portal.Domain.Turnstile { Id = EntryReader, Name = "Entrada 1", Direction = global::Portaria.Portal.Domain.TurnstileDirection.Entry });
+            db.Turnstiles.Add(new global::Portaria.Portal.Domain.Turnstile { Id = ExitReader, Name = "Saída 1", Direction = global::Portaria.Portal.Domain.TurnstileDirection.Exit });
+            return await db.SaveChangesAsync();
+        });
         s.Portaria = await s.LoginAsync("portaria1", "senha12345");
         s.OfficeA = await s.LoginAsync("sorriso", "senha12345");
         s.OfficeB = await s.LoginAsync("dermato", "senha12345");
@@ -127,10 +153,11 @@ public sealed class Scenario : IAsyncDisposable
         return f;
     }
 
-    public async Task<AccessRequestDto> WalkInAsync(Guid officeId, string name = "João da Silva")
+    public async Task<AccessRequestDto> WalkInAsync(Guid officeId, string name = "João da Silva", string? cpf = null, bool withPhoto = true)
     {
         var r = await Portaria.PostAsync("/api/requests",
-            Form(new() { ["officeId"] = officeId.ToString(), ["visitorName"] = name, ["document"] = "123" }, FakeJpeg()));
+            Form(new() { ["officeId"] = officeId.ToString(), ["cpf"] = cpf ?? NewCpf(), ["visitorName"] = name, ["consent"] = "true" },
+                withPhoto ? FakeJpeg() : null));
         Assert.True(r.IsSuccessStatusCode, await r.Content.ReadAsStringAsync());
         return (await r.Content.ReadFromJsonAsync<AccessRequestDto>(Json))!;
     }

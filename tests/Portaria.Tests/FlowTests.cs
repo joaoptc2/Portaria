@@ -13,7 +13,8 @@ namespace Portaria.Tests;
 
 public class FlowTests
 {
-    private static readonly Guid Turnstile = Guid.Parse("11111111-1111-1111-1111-111111111111");
+    private static readonly Guid EntryReader = Scenario.EntryReader;
+    private static readonly Guid ExitReader = Scenario.ExitReader;
 
     // ------------------------------------------------------------------ regras do Portal
 
@@ -54,15 +55,16 @@ public class FlowTests
     }
 
     [Fact]
-    public async Task Recusa_apaga_a_foto_na_hora()
+    public async Task Recusa_mantem_o_cadastro_da_pessoa()
     {
         await using var s = await Scenario.CreateAsync();
         var req = await s.WalkInAsync(s.A.Id);
         (await s.OfficeA.PostAsJsonAsync($"/api/requests/{req.Id}/deny", new { note = "Não temos horário" })).EnsureSuccessStatusCode();
         var after = await s.GetRequestAsync(s.Portaria, req.Id);
         Assert.Equal("Denied", after.Status);
-        Assert.False(after.HasPhoto);
-        Assert.Equal(HttpStatusCode.NotFound, (await s.Portaria.GetAsync($"/api/requests/{req.Id}/photo")).StatusCode);
+        // O cadastro (nome, CPF, foto) fica guardado para a próxima visita.
+        Assert.True(after.HasPhoto);
+        Assert.Equal(HttpStatusCode.OK, (await s.Portaria.GetAsync($"/api/requests/{req.Id}/photo")).StatusCode);
     }
 
     [Fact]
@@ -70,7 +72,7 @@ public class FlowTests
     {
         await using var s = await Scenario.CreateAsync();
         var r = await s.Portaria.PostAsync("/api/requests",
-            Scenario.Form(new() { ["officeId"] = s.A.Id.ToString(), ["visitorName"] = "Fulano Teste" }, new byte[5000]));
+            Scenario.Form(new() { ["officeId"] = s.A.Id.ToString(), ["cpf"] = Scenario.NewCpf(), ["visitorName"] = "Fulano Teste", ["consent"] = "true" }, new byte[5000]));
         Assert.Equal(HttpStatusCode.BadRequest, r.StatusCode);
         Assert.Contains("Formato", await r.Content.ReadAsStringAsync());
     }
@@ -105,6 +107,8 @@ public class FlowTests
         var from = DateTime.UtcNow.AddDays(1);
         var r = await s.OfficeA.PostAsync("/api/preregistrations", Scenario.Form(new()
         {
+            ["cpf"] = Scenario.NewCpf(),
+            ["consent"] = "true",
             ["visitorName"] = "Maria Paciente",
             ["phone"] = "31999999999",
             ["validFrom"] = from.ToString("O"),
@@ -143,6 +147,8 @@ public class FlowTests
         var from = DateTime.UtcNow.AddHours(5);
         var r = await s.OfficeA.PostAsync("/api/preregistrations", Scenario.Form(new()
         {
+            ["cpf"] = Scenario.NewCpf(),
+            ["consent"] = "true",
             ["visitorName"] = "Maria Paciente",
             ["validFrom"] = from.ToString("O"),
             ["validUntil"] = from.AddHours(-1).ToString("O"),
@@ -152,6 +158,8 @@ public class FlowTests
         // Portaria não faz pré-cadastro.
         var p = await s.Portaria.PostAsync("/api/preregistrations", Scenario.Form(new()
         {
+            ["cpf"] = Scenario.NewCpf(),
+            ["consent"] = "true",
             ["visitorName"] = "Maria Paciente",
             ["validFrom"] = from.ToString("O"),
             ["validUntil"] = from.AddHours(1).ToString("O"),
@@ -178,7 +186,6 @@ public class FlowTests
         });
         var after = await s.GetRequestAsync(s.Portaria, req.Id);
         Assert.Equal("Expired", after.Status);
-        Assert.False(after.HasPhoto);
     }
 
     [Fact]
@@ -213,23 +220,23 @@ public class FlowTests
         await bridge.Processor.RunOnceAsync(CancellationToken.None);
         var remote = Assert.Single(bridge.Facial.Visitors);
         Assert.Equal("Carlos Visitante", remote.Value.Name);
-        Assert.Equal([Turnstile], remote.Value.Controllers);
+        Assert.Equal([EntryReader, ExitReader], remote.Value.Controllers); // regra 1: entrada + saída
         await bridge.Processor.RunOnceAsync(CancellationToken.None);
 
         await Until(async () => (await s.GetRequestAsync(s.Portaria, req.Id)).AccessStatus == "Registered");
         var registered = await s.GetRequestAsync(s.Portaria, req.Id);
-        Assert.False(registered.HasPhoto); // LGPD: apagada no Portal após o cadastro
+        Assert.True(registered.HasPhoto); // fica no cadastro da pessoa para a próxima visita
         Assert.Null(bridge.Store.Active().Single(c => c.Command.AccessRequestId == req.Id).Photo);
 
         // Passou na catraca.
-        bridge.Facial.Entries[remote.Key] = [new RemoteEntry(DateTime.UtcNow, Turnstile, "Catraca 1")];
+        bridge.Facial.Entries[remote.Key] = [new RemoteEntry(DateTime.UtcNow, EntryReader, "Catraca 1")];
         bridge.ForceEntriesCheck();
         await bridge.Processor.RunOnceAsync(CancellationToken.None);
         await Until(async () => (await s.GetRequestAsync(s.OfficeA, req.Id)).EnteredAtUtc is not null);
 
         var page = await s.OfficeA.GetFromJsonAsync<MessagesPage>($"/api/offices/{s.A.Id}/messages", Scenario.Json);
         Assert.Contains(page!.Messages, m => m.Body.Contains("Pode subir"));
-        Assert.Contains(page.Messages, m => m.Body.Contains("entrou às") && m.Body.Contains("Catraca 1"));
+        Assert.Contains(page.Messages, m => m.Body.Contains("entrou às") && m.Body.Contains("Entrada 1"));
     }
 
     [Fact]
@@ -260,6 +267,8 @@ public class FlowTests
         var from = DateTime.UtcNow.AddDays(2);
         var r = await s.OfficeA.PostAsync("/api/preregistrations", Scenario.Form(new()
         {
+            ["cpf"] = Scenario.NewCpf(),
+            ["consent"] = "true",
             ["visitorName"] = "Paciente Futuro",
             ["validFrom"] = from.ToString("O"),
             ["validUntil"] = from.AddHours(2).ToString("O"),
@@ -364,7 +373,7 @@ public class FlowTests
     }
 
     /// <summary>Ponte real (PortalLink + CommandProcessor) ligada ao Portal em memória.</summary>
-    private sealed class BridgeHarness : IAsyncDisposable
+    internal sealed class BridgeHarness : IAsyncDisposable
     {
         public required LocalStore Store { get; init; }
         public required FakeAcessoFacial Facial { get; init; }
@@ -373,17 +382,16 @@ public class FlowTests
         public required ManualClock Clock { get; init; }
         private string _dbPath = "";
 
-        public static async Task<BridgeHarness> StartAsync(PortalFactory factory, string apiKey = PortalFactory.BridgeKey, bool waitConnected = true)
+        public static async Task<BridgeHarness> StartAsync(PortalFactory factory, string apiKey = PortalFactory.BridgeKey, bool waitConnected = true, int entriesPollSeconds = 3600)
         {
             var path = Path.Combine(Path.GetTempPath(), $"bridge-test-{Guid.NewGuid():N}.db");
             var store = new LocalStore($"Data Source={path};Pooling=False");
-            var settings = Options.Create(new BridgeSettings { PortalUrl = factory.Server.BaseAddress.ToString(), ApiKey = apiKey, EntriesPollSeconds = 3600 });
-            var link = new PortalLink(settings, store, new TestHttpFactory(factory), NullLogger<PortalLink>.Instance,
-                () => factory.Server.CreateHandler());
+            var settings = Options.Create(new BridgeSettings { PortalUrl = factory.Server.BaseAddress.ToString(), ApiKey = apiKey, EntriesPollSeconds = entriesPollSeconds });
             var facial = new FakeAcessoFacial();
+            var link = new PortalLink(settings, store, new TestHttpFactory(factory), facial, NullLogger<PortalLink>.Instance,
+                () => factory.Server.CreateHandler());
             var clock = new ManualClock();
-            var processor = new CommandProcessor(store, facial, link, settings,
-                Options.Create(new AcessoFacialSettings { TurnstileControllerIds = [Turnstile] }), clock, NullLogger<CommandProcessor>.Instance);
+            var processor = new CommandProcessor(store, facial, link, settings, clock, NullLogger<CommandProcessor>.Instance);
             await link.StartAsync(CancellationToken.None);
             if (waitConnected) await Until(() => link.Connected);
             if (waitConnected)

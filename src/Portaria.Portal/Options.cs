@@ -21,10 +21,13 @@ public sealed class PortalOptions
     public int PreRegistrationMaxSpanDays { get; set; } = 30;
 
     /// <summary>
-    /// Teto de retenção da foto no Portal, mesmo sem confirmação da Ponte (LGPD: minimização).
-    /// Contado a partir do fim da validade do pedido.
+    /// Retenção do cadastro de pessoas (LGPD): quem não volta ao prédio há este número de meses
+    /// tem cadastro e foto apagados automaticamente. 0 = guardar até a administração apagar.
     /// </summary>
-    public int PhotoMaxRetentionHours { get; set; } = 24;
+    public int PeopleRetentionMonths { get; set; }
+
+    /// <summary>Buscas por CPF por usuário por minuto (portaria/consultório) — freia varredura de CPFs.</summary>
+    public int CpfLookupsPerMinute { get; set; } = 20;
 
     /// <summary>Tamanho máximo da foto enviada (bytes).</summary>
     public int MaxPhotoBytes { get; set; } = 8 * 1024 * 1024;
