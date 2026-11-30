@@ -3,6 +3,7 @@ import { api } from '../api'
 import { isPortaria, useAuth } from '../auth'
 import { fmtWhen } from '../format'
 import { useRealtime } from '../realtime'
+import { setActiveOffice } from '../activeView'
 import type { AccessRequest, Conversation, Message, MessagesPage } from '../types'
 import { RequestCard } from './RequestCard'
 import { NewVisitorDialog } from './NewVisitorDialog'
@@ -15,7 +16,23 @@ export function ConversationList({ selected, onSelect }: { selected: string | nu
   const [items, setItems] = useState<Conversation[] | null>(null)
   const [q, setQ] = useState('')
 
-  const load = useCallback(() => { api<Conversation[]>('/api/conversations').then(setItems).catch(() => {}) }, [])
+  // Conversa que acabou de receber mensagem pisca na lista por alguns segundos.
+  const [flash, setFlash] = useState<Set<string>>(new Set())
+  const lastSeen = useRef<Map<string, number>>(new Map())
+  const load = useCallback(() => {
+    api<Conversation[]>('/api/conversations').then((list) => {
+      const changed = list.filter((c) => {
+        const prev = lastSeen.current.get(c.officeId)
+        return c.lastMessage && prev !== undefined && c.lastMessage.id > prev && c.unread > 0
+      }).map((c) => c.officeId)
+      list.forEach((c) => lastSeen.current.set(c.officeId, c.lastMessage?.id ?? 0))
+      setItems(list)
+      if (changed.length) {
+        setFlash(new Set(changed))
+        window.setTimeout(() => setFlash(new Set()), 4000)
+      }
+    }).catch(() => {})
+  }, [])
   useEffect(() => { load() }, [load])
 
   // Qualquer evento pode mudar a ordem/contadores: recarrega (barato, dezenas de consultórios).
@@ -45,7 +62,7 @@ export function ConversationList({ selected, onSelect }: { selected: string | nu
           <ul>
             {filtered.map((c) => (
               <li key={c.officeId}>
-                <button className={`conv-item ${selected === c.officeId ? 'active' : ''}`} onClick={() => onSelect(c)}>
+                <button className={`conv-item ${selected === c.officeId ? 'active' : ''} ${c.unread > 0 ? 'has-unread' : ''} ${flash.has(c.officeId) ? 'flash' : ''}`} onClick={() => onSelect(c)}>
                   <div className="conv-top">
                     <strong>{c.officeName}</strong>
                     {c.lastMessage && <time>{fmtWhen(c.lastMessage.createdAtUtc)}</time>}
@@ -115,6 +132,25 @@ export function ChatPanel({ officeId, title, subtitle, onBack }: ChatProps) {
     setRequests({})
     load()
   }, [load])
+
+  useEffect(() => {
+    setActiveOffice(officeId)
+    return () => setActiveOffice(null)
+  }, [officeId])
+
+  // Consultório com a regra 2: quem está no prédio esperando a liberação da saída.
+  const officeUserHere = me?.officeId === officeId
+  const [inside, setInside] = useState<AccessRequest[]>([])
+  const loadInside = useCallback(() => {
+    if (!officeUserHere) return
+    api<AccessRequest[]>('/api/requests?scope=inside').then(setInside).catch(() => {})
+  }, [officeUserHere])
+  useEffect(() => {
+    loadInside()
+    const offs = [rt.onRequest((r) => { if (r.officeId === officeId) loadInside() }), rt.onResync(loadInside)]
+    return () => offs.forEach((off) => off())
+  }, [rt, officeId, loadInside])
+  const waitingExit = inside.filter((r) => r.rule === 'ExitRelease' && !r.exitReleasedAtUtc)
 
   useEffect(() => {
     const offs = [
@@ -190,6 +226,13 @@ export function ChatPanel({ officeId, title, subtitle, onBack }: ChatProps) {
         <div className="pending-strip">
           <div className="pending-label">{pending.length === 1 ? '1 visitante aguardando na portaria' : `${pending.length} visitantes aguardando na portaria`}</div>
           {pending.map((r) => <RequestCard key={r.id} request={r} />)}
+        </div>
+      )}
+
+      {officeUser && waitingExit.length > 0 && (
+        <div className="pending-strip pending-strip-exit">
+          <div className="pending-label">{waitingExit.length === 1 ? '1 pessoa no prédio aguardando liberação de saída' : `${waitingExit.length} pessoas no prédio aguardando liberação de saída`}</div>
+          {waitingExit.map((r) => <RequestCard key={r.id} request={r} compact />)}
         </div>
       )}
 

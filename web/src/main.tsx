@@ -9,6 +9,7 @@ import { Home } from './pages/Home'
 import { Today } from './pages/Today'
 import { PreRegistrations } from './pages/PreRegistrations'
 import { Admin } from './pages/Admin'
+import { People } from './pages/People'
 import { ChangePassword, Login, Selfie } from './pages/Public'
 import './index.css'
 
@@ -28,6 +29,7 @@ function App() {
               <Route path="/senha" element={<ChangePassword />} />
               {isPortaria(me) && <Route path="/hoje" element={<Today />} />}
               {me.role === 'Admin' && <Route path="/admin" element={<Admin />} />}
+              {me.role === 'Admin' && <Route path="/pessoas" element={<People />} />}
               {me.role === 'Consultorio' && <Route path="/pre-cadastros" element={<PreRegistrations />} />}
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>

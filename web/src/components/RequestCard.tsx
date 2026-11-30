@@ -7,7 +7,11 @@ import { Pill, useToast } from './ui'
 
 /** Status do pedido + do cadastro na catraca, numa frase que a recepção entende. */
 export function statusOf(r: AccessRequest): { tone: 'ok' | 'warn' | 'danger' | 'info' | 'muted'; text: string } {
-  if (r.enteredAtUtc) return { tone: 'ok', text: `Entrou às ${fmtTime(r.enteredAtUtc)}` }
+  if (r.exitedAtUtc) return { tone: 'muted', text: `Saiu às ${fmtTime(r.exitedAtUtc)}` }
+  if (r.enteredAtUtc) {
+    if (r.rule === 'ExitRelease' && !r.exitReleasedAtUtc) return { tone: 'warn', text: `Entrou às ${fmtTime(r.enteredAtUtc)} · saída bloqueada` }
+    return { tone: 'ok', text: `Entrou às ${fmtTime(r.enteredAtUtc)}${r.exitReleasedAtUtc ? ' · saída liberada' : ''}` }
+  }
   switch (r.status) {
     case 'Pending': return { tone: 'warn', text: 'Aguardando o consultório' }
     case 'AwaitingPhoto': return { tone: 'warn', text: 'Aguardando a foto do visitante' }
@@ -41,7 +45,7 @@ export function RequestPhoto({ request, size = 'md' }: { request: AccessRequest;
   return (
     <div className={`req-photo req-photo-${size}`}>
       {url ? <img src={url} alt={`Foto de ${request.visitorName}`} />
-        : <span title="A foto é apagada depois do cadastro na catraca (LGPD)">{initials(request.visitorName)}</span>}
+        : <span title={request.hasPhoto ? 'Carregando foto' : 'Sem foto no cadastro'}>{initials(request.visitorName)}</span>}
     </div>
   )
 }
@@ -58,6 +62,10 @@ export function RequestCard({ request, compact, hideDecision }: { request: Acces
   const mineToDecide = request.status === 'Pending' && me?.officeId === request.officeId && !hideDecision
   const canCancel = (request.status === 'Pending' && isPortaria(me))
     || (['Approved', 'AwaitingPhoto'].includes(request.status) && !request.enteredAtUtc && request.accessStatus !== 'Revoked')
+  // Regra 2: quem entrou só sai depois que o consultório libera.
+  const canReleaseExit = request.rule === 'ExitRelease' && request.status === 'Approved' && !request.exitReleasedAtUtc
+    && !request.exitedAtUtc && (me?.officeId === request.officeId || me?.role === 'Admin')
+    && (Boolean(request.enteredAtUtc) || request.accessStatus === 'Registered')
 
   const act = async (path: string, body?: unknown, ok?: string) => {
     setBusy(true)
@@ -88,7 +96,7 @@ export function RequestCard({ request, compact, hideDecision }: { request: Acces
         </div>
         {(request.document || request.notes) && (
           <div className="req-meta">
-            {request.document && <>Doc.: {request.document}</>}
+            {request.document && <>CPF {request.document}</>}
             {request.document && request.notes && ' · '}
             {request.notes}
           </div>
@@ -96,6 +104,19 @@ export function RequestCard({ request, compact, hideDecision }: { request: Acces
         {request.decisionNote && <div className="req-note">“{request.decisionNote}” — {request.decidedByName}</div>}
         {request.accessStatus === 'Failed' && request.accessMessage && <div className="req-error">{request.accessMessage}</div>}
         {request.accessStatus === 'Registering' && request.accessMessage && <div className="req-warn">{request.accessMessage}</div>}
+        {request.rule === 'ExitRelease' && request.status === 'Approved' && !request.exitedAtUtc && (
+          <div className="req-meta">
+            {request.exitReleasedAtUtc
+              ? <>Saída liberada por {request.exitReleasedByName} às {fmtTime(request.exitReleasedAtUtc)}</>
+              : <>Saída só com liberação do consultório</>}
+          </div>
+        )}
+        {canReleaseExit && !hideDecision && (
+          <div className="req-actions">
+            <button className="btn btn-success btn-lg" disabled={busy}
+              onClick={() => act('release-exit', {}, 'Saída liberada')}>Liberar saída</button>
+          </div>
+        )}
 
         {mineToDecide && !denying && (
           <div className="req-actions">

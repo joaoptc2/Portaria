@@ -4,6 +4,7 @@ import { localToIso, todayInput } from '../format'
 import { useRealtime } from '../realtime'
 import type { AccessRequest } from '../types'
 import { PhotoCapture } from '../components/PhotoCapture'
+import { emptyPerson, PersonPicker, type PersonDraft } from '../components/PersonPicker'
 import { RequestCard } from '../components/RequestCard'
 import { Dialog, Empty, Spinner, useToast } from '../components/ui'
 
@@ -79,45 +80,61 @@ export function PreRegistrations() {
 
 function NewPreRegistration({ onClose, onCreated }: { onClose: () => void; onCreated: (r: AccessRequest) => void }) {
   const toast = useToast()
-  const [name, setName] = useState('')
-  const [doc, setDoc] = useState('')
+  const [person, setPerson] = useState<PersonDraft>(emptyPerson)
   const [phone, setPhone] = useState('')
   const [notes, setNotes] = useState('')
   const [date, setDate] = useState(todayInput())
   const [from, setFrom] = useState('08:00')
   const [until, setUntil] = useState('18:00')
   const [endDate, setEndDate] = useState('')
-  const [mode, setMode] = useState<'link' | 'photo'>('link')
+  const [mode, setMode] = useState<'stored' | 'link' | 'photo'>('link')
   const [photo, setPhoto] = useState<Blob | null>(null)
   const [consent, setConsent] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
+  const identified = person.status === 'found' || person.status === 'new'
+  const hasStored = Boolean(person.person?.photoDataUrl)
+
+  // Quem já tem foto no cadastro entra com ela por padrão; quem não tem recebe o link.
+  const onPerson = (p: PersonDraft) => {
+    setPerson(p)
+    if (p.status === 'found') {
+      setMode(p.person?.photoDataUrl ? 'stored' : 'link')
+      setPhone(p.person?.phone ?? '')
+    }
+  }
+
   const submit = async (e: React.FormEvent) => {
     e.preventDefault()
     setError(null)
-    if (name.trim().length < 3) return setError('Informe o nome completo.')
+    if (!identified) return setError('Digite o CPF do visitante.')
+    if (person.status === 'new' && person.name.trim().length < 3) return setError('Informe o nome completo.')
     const validFrom = localToIso(date, from)
     const validUntil = localToIso(endDate || date, until)
     if (new Date(validUntil) <= new Date(validFrom)) return setError('O horário final precisa ser depois do inicial.')
     if (new Date(validUntil) <= new Date()) return setError('Esse horário já passou.')
     if (mode === 'photo' && !photo) return setError('Tire ou escolha a foto — ou envie o link para o visitante.')
     if (mode === 'photo' && !consent) return setError('Confirme que o visitante autorizou o uso da foto.')
-    if (mode === 'link' && !phone.trim()) return setError('Informe o celular para enviar o link (ou tire a foto agora).')
+    const contact = person.status === 'new' ? person.phone : phone
+    if (mode === 'link' && !contact.trim()) return setError('Informe o celular para enviar o link (ou tire a foto agora).')
 
     setBusy(true)
     try {
       const form = new FormData()
-      form.append('visitorName', name.trim())
-      if (doc.trim()) form.append('document', doc.trim())
-      if (phone.trim()) form.append('phone', phone.trim())
+      form.append('cpf', person.cpf)
+      if (person.status === 'new') form.append('visitorName', person.name.trim())
+      if (contact.trim()) form.append('phone', contact.trim())
       if (notes.trim()) form.append('notes', notes.trim())
       form.append('validFrom', validFrom)
       form.append('validUntil', validUntil)
-      if (mode === 'photo' && photo) form.append('photo', photo, 'visitante.jpg')
+      if (mode === 'photo' && photo) {
+        form.append('photo', photo, 'visitante.jpg')
+        form.append('consent', 'true')
+      }
       const r = await api<AccessRequest>('/api/preregistrations', { method: 'POST', body: form })
       toast('Pré-cadastro criado')
-      onCreated(r)
+      onCreated(r.selfiePath || mode !== 'link' ? r : { ...r, phone: contact })
     } catch (err) {
       setError((err as Error).message)
     } finally {
@@ -129,35 +146,41 @@ function NewPreRegistration({ onClose, onCreated }: { onClose: () => void; onCre
     <Dialog title="Novo pré-cadastro" onClose={onClose} wide>
       <form className="pre-form" onSubmit={submit}>
         <div className="fields">
-          <label>Nome completo<input value={name} onChange={(e) => setName(e.target.value)} maxLength={120} autoComplete="off" /></label>
-          <div className="row">
-            <label>Celular<input value={phone} onChange={(e) => setPhone(e.target.value)} inputMode="tel" maxLength={40} placeholder="(31) 99999-9999" /></label>
-            <label>Documento (opcional)<input value={doc} onChange={(e) => setDoc(e.target.value)} maxLength={40} /></label>
-          </div>
-          <div className="row">
-            <label>Dia<input type="date" value={date} min={todayInput()} onChange={(e) => setDate(e.target.value)} /></label>
-            <label>Das<input type="time" value={from} onChange={(e) => setFrom(e.target.value)} /></label>
-            <label>Até<input type="time" value={until} onChange={(e) => setUntil(e.target.value)} /></label>
-          </div>
-          <details>
-            <summary>Vale por vários dias?</summary>
-            <label>Último dia<input type="date" value={endDate} min={date} onChange={(e) => setEndDate(e.target.value)} /></label>
-          </details>
-          <label>Observação (opcional)<input value={notes} onChange={(e) => setNotes(e.target.value)} maxLength={300} placeholder="Ex.: consulta com Dr. Paulo" /></label>
+          <PersonPicker value={person} onChange={onPerson} askPhone />
+          {identified && (
+            <>
+              <div className="row">
+                <label>Dia<input type="date" value={date} min={todayInput()} onChange={(e) => setDate(e.target.value)} /></label>
+                <label>Das<input type="time" value={from} onChange={(e) => setFrom(e.target.value)} /></label>
+                <label>Até<input type="time" value={until} onChange={(e) => setUntil(e.target.value)} /></label>
+              </div>
+              <details>
+                <summary>Vale por vários dias?</summary>
+                <label>Último dia<input type="date" value={endDate} min={date} onChange={(e) => setEndDate(e.target.value)} /></label>
+              </details>
+              <label>Observação (opcional)<input value={notes} onChange={(e) => setNotes(e.target.value)} maxLength={300} placeholder="Ex.: consulta com Dr. Paulo" /></label>
 
-          <fieldset className="segmented">
-            <legend>Foto para a catraca</legend>
-            <label className={mode === 'link' ? 'on' : ''}><input type="radio" checked={mode === 'link'} onChange={() => setMode('link')} />Enviar link para o visitante tirar a selfie</label>
-            <label className={mode === 'photo' ? 'on' : ''}><input type="radio" checked={mode === 'photo'} onChange={() => setMode('photo')} />Tirar ou anexar a foto agora</label>
-          </fieldset>
+              <fieldset className="segmented">
+                <legend>Foto para a catraca</legend>
+                {hasStored && (
+                  <label className={mode === 'stored' ? 'on' : ''}><input type="radio" checked={mode === 'stored'} onChange={() => setMode('stored')} />Usar a foto do cadastro</label>
+                )}
+                <label className={mode === 'link' ? 'on' : ''}><input type="radio" checked={mode === 'link'} onChange={() => setMode('link')} />Enviar link para o visitante tirar a selfie</label>
+                <label className={mode === 'photo' ? 'on' : ''}><input type="radio" checked={mode === 'photo'} onChange={() => setMode('photo')} />Tirar ou anexar a foto agora</label>
+              </fieldset>
+              {mode === 'link' && person.status === 'found' && (
+                <label>Celular para o link<input value={phone} onChange={(e) => setPhone(e.target.value)} inputMode="tel" maxLength={40} placeholder="(31) 99999-9999" /></label>
+              )}
+            </>
+          )}
         </div>
 
-        {mode === 'photo' && (
+        {identified && mode === 'photo' && (
           <div className="pre-photo">
             <PhotoCapture value={photo} onChange={setPhoto} />
             <label className="check">
               <input type="checkbox" checked={consent} onChange={(e) => setConsent(e.target.checked)} />
-              <span>O visitante autorizou o uso da foto para entrar pela catraca neste período.</span>
+              <span>O visitante autorizou o uso da foto para entrar pela catraca (a foto fica no cadastro do prédio).</span>
             </label>
           </div>
         )}
@@ -165,7 +188,7 @@ function NewPreRegistration({ onClose, onCreated }: { onClose: () => void; onCre
         {error && <p className="field-error">{error}</p>}
         <div className="dialog-actions">
           <button type="button" className="btn" onClick={onClose}>Cancelar</button>
-          <button className="btn btn-primary btn-lg" disabled={busy}>{busy ? 'Salvando…' : 'Criar pré-cadastro'}</button>
+          <button className="btn btn-primary btn-lg" disabled={busy || !identified}>{busy ? 'Salvando…' : 'Criar pré-cadastro'}</button>
         </div>
       </form>
     </Dialog>

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { shrinkPhoto } from '../photo'
 
 interface Props {
@@ -12,12 +12,18 @@ interface Props {
 /**
  * Foto do visitante: câmera ao vivo (webcam da portaria ou do celular) com moldura de rosto, ou
  * arquivo. A câmera é desligada assim que a foto é tirada ou o componente sai da tela.
+ *
+ * Correção da "tela cinza": antes o vídeo recebia a câmera num requestAnimationFrame logo após
+ * mudar o estado — às vezes o <video> ainda não existia nesse momento e a imagem nunca aparecia.
+ * Agora o stream fica no estado e um efeito liga stream e <video> quando os dois existem; o
+ * botão "Tirar foto" só habilita quando o vídeo de fato tem imagem.
  */
 export function PhotoCapture({ value, onChange, facing = 'user', hint }: Props) {
   const videoRef = useRef<HTMLVideoElement>(null)
-  const streamRef = useRef<MediaStream | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
-  const [live, setLive] = useState(false)
+  const [stream, setStream] = useState<MediaStream | null>(null)
+  const [ready, setReady] = useState(false)
+  const [starting, setStarting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [preview, setPreview] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -29,39 +35,69 @@ export function PhotoCapture({ value, onChange, facing = 'user', hint }: Props) 
     return () => URL.revokeObjectURL(url)
   }, [value])
 
-  const stop = () => {
-    streamRef.current?.getTracks().forEach((t) => t.stop())
-    streamRef.current = null
-    setLive(false)
-  }
-  useEffect(() => stop, [])
+  const stop = useCallback(() => {
+    setStream((s) => { s?.getTracks().forEach((t) => t.stop()); return null })
+    setReady(false)
+  }, [])
+
+  // Desliga a câmera ao sair da tela (fechar o diálogo, trocar de página).
+  const streamRef = useRef<MediaStream | null>(null)
+  streamRef.current = stream
+  useEffect(() => () => streamRef.current?.getTracks().forEach((t) => t.stop()), [])
+
+  // Liga o stream ao <video> quando os dois existem.
+  useEffect(() => {
+    const v = videoRef.current
+    if (!v || !stream) return
+    v.srcObject = stream
+    const onReady = () => {
+      v.play().then(() => setReady(v.videoWidth > 0)).catch(() => setReady(v.videoWidth > 0))
+    }
+    v.addEventListener('loadedmetadata', onReady)
+    if (v.readyState >= 1) onReady()
+    // Se em 5 s não vier imagem, avisa em vez de deixar a tela cinza.
+    const timer = window.setTimeout(() => {
+      if (!v.videoWidth) setError('A câmera abriu mas não mandou imagem. Feche outros programas que usam a câmera (Teams, Zoom, WhatsApp) e tente de novo, ou use "Escolher arquivo".')
+    }, 5000)
+    return () => { v.removeEventListener('loadedmetadata', onReady); window.clearTimeout(timer) }
+  }, [stream])
 
   const start = async () => {
     setError(null)
+    if (!window.isSecureContext) {
+      setError('A câmera só funciona com o site aberto em https://. Use "Escolher arquivo" ou abra pelo endereço com https.')
+      return
+    }
     if (!navigator.mediaDevices?.getUserMedia) {
       setError('Este navegador não dá acesso à câmera. Use "Escolher arquivo".')
       return
     }
+    setStarting(true)
+    stop()
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 960 } },
-        audio: false,
-      })
-      streamRef.current = stream
-      setLive(true)
+      let s: MediaStream
+      try {
+        s = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 960 } },
+          audio: false,
+        })
+      } catch (first) {
+        // Algumas webcams recusam as dimensões pedidas: tenta de novo sem exigências.
+        if ((first as DOMException).name === 'OverconstrainedError' || (first as DOMException).name === 'NotReadableError') {
+          s = await navigator.mediaDevices.getUserMedia({ video: true, audio: false })
+        } else throw first
+      }
       onChange(null)
-      requestAnimationFrame(() => {
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream
-          void videoRef.current.play()
-        }
-      })
+      setStream(s)
     } catch (e) {
       const name = (e as DOMException).name
       setError(name === 'NotAllowedError'
-        ? 'A câmera foi bloqueada. Libere o acesso no cadeado ao lado do endereço do site.'
+        ? 'A câmera foi bloqueada. Libere o acesso no cadeado ao lado do endereço do site e tente de novo.'
         : name === 'NotFoundError' ? 'Nenhuma câmera encontrada. Use "Escolher arquivo".'
+        : name === 'NotReadableError' ? 'A câmera está em uso por outro programa. Feche-o e tente de novo.'
         : 'Não foi possível abrir a câmera. Use "Escolher arquivo".')
+    } finally {
+      setStarting(false)
     }
   }
 
@@ -73,9 +109,7 @@ export function PhotoCapture({ value, onChange, facing = 'user', hint }: Props) 
       const canvas = document.createElement('canvas')
       canvas.width = v.videoWidth
       canvas.height = v.videoHeight
-      const ctx = canvas.getContext('2d')!
-      // Câmera frontal aparece espelhada na tela; a foto sai na orientação real.
-      ctx.drawImage(v, 0, 0)
+      canvas.getContext('2d')!.drawImage(v, 0, 0)
       const raw = await new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/jpeg', 0.92))
       if (raw) onChange(await shrinkPhoto(raw))
       stop()
@@ -99,10 +133,13 @@ export function PhotoCapture({ value, onChange, facing = 'user', hint }: Props) 
     }
   }
 
+  const live = stream !== null
+
   return (
     <div className="photo-capture">
       <div className={`photo-frame ${live ? 'is-live' : ''}`}>
-        {live && <video ref={videoRef} playsInline muted className={facing === 'user' ? 'mirror' : ''} />}
+        {live && <video ref={videoRef} playsInline muted autoPlay className={facing === 'user' ? 'mirror' : ''} />}
+        {live && !ready && <div className="photo-loading">Abrindo a câmera…</div>}
         {!live && preview && <img src={preview} alt="Foto do visitante" />}
         {!live && !preview && (
           <div className="photo-placeholder">
@@ -110,19 +147,19 @@ export function PhotoCapture({ value, onChange, facing = 'user', hint }: Props) 
             <span>{hint ?? 'Rosto de frente, sem óculos escuros nem boné'}</span>
           </div>
         )}
-        {live && <div className="face-guide" aria-hidden="true" />}
+        {live && ready && <div className="face-guide" aria-hidden="true" />}
       </div>
 
       <div className="photo-actions">
         {live ? (
           <>
-            <button type="button" className="btn btn-primary" onClick={shoot} disabled={busy}>Tirar foto</button>
+            <button type="button" className="btn btn-primary" onClick={shoot} disabled={busy || !ready}>Tirar foto</button>
             <button type="button" className="btn" onClick={stop}>Cancelar</button>
           </>
         ) : (
           <>
-            <button type="button" className="btn btn-primary" onClick={start} disabled={busy}>
-              {preview ? 'Tirar outra' : 'Abrir câmera'}
+            <button type="button" className="btn btn-primary" onClick={start} disabled={busy || starting}>
+              {starting ? 'Abrindo…' : preview ? 'Tirar outra' : 'Abrir câmera'}
             </button>
             <button type="button" className="btn" onClick={() => fileRef.current?.click()} disabled={busy}>Escolher arquivo</button>
           </>
