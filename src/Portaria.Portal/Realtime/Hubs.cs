@@ -47,6 +47,7 @@ public sealed class BridgeConnectionTracker
 
     public DateTime? LastSeenUtc { get; private set; }
     public bool Connected { get { lock (_lock) return _connectionId is not null; } }
+    public string? ConnectionId { get { lock (_lock) return _connectionId; } }
 
     public void Connect(string connectionId)
     {
@@ -136,5 +137,39 @@ public sealed class BridgeHub(
         tracker.Touch();
         using var scope = scopes.CreateScope();
         await scope.ServiceProvider.GetRequiredService<AccessRequestService>().ApplyReportAsync(report);
+    }
+}
+
+/// <summary>
+/// Chamada com resposta à Ponte (gestão das catracas). Usa o recurso de "resultado do cliente"
+/// do SignalR: o Portal chama um método na Ponte e espera o retorno, com tempo limite.
+/// </summary>
+public sealed class BridgeRpcClient(IHubContext<BridgeHub> hub, BridgeConnectionTracker tracker, ILogger<BridgeRpcClient> logger)
+{
+    public static readonly TimeSpan Timeout = TimeSpan.FromSeconds(20);
+
+    public async Task<RpcResult<T>> CallAsync<T>(string method, object? arg, CancellationToken ct)
+    {
+        var connectionId = tracker.ConnectionId;
+        if (connectionId is null)
+            return RpcResult<T>.Fail("O servidor do prédio (Ponte) está desconectado. Confira se ele está ligado e com internet.");
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(Timeout);
+        try
+        {
+            var client = hub.Clients.Client(connectionId);
+            return arg is null
+                ? await client.InvokeAsync<RpcResult<T>>(method, cts.Token)
+                : await client.InvokeAsync<RpcResult<T>>(method, arg, cts.Token);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return RpcResult<T>.Fail("O servidor do prédio não respondeu a tempo. Tente de novo.");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "Chamada {Method} à Ponte falhou.", method);
+            return RpcResult<T>.Fail("Falha ao falar com o servidor do prédio: " + ex.Message);
+        }
     }
 }

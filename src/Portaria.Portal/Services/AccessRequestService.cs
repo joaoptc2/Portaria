@@ -22,7 +22,14 @@ public sealed class BusinessException(int status, string message) : Exception(me
     public static BusinessException Conflict(string m) => new(409, m);
 }
 
-public sealed record VisitorInput(string? Name, string? Document, string? Phone, string? Notes);
+/// <summary>Quem está entrando: o CPF é obrigatório; nome só é usado quando o CPF ainda não tem cadastro.</summary>
+public sealed record PersonInput(string? Cpf, string? Name, string? Phone);
+
+/// <summary>Foto enviada agora (opcional para quem já tem cadastro com foto) e a declaração de aviso/consentimento.</summary>
+public sealed record PhotoInput(byte[]? Bytes, string? ContentType, bool Consent)
+{
+    public static readonly PhotoInput None = new(null, null, false);
+}
 
 /// <summary>
 /// Regras dos pedidos de acesso — o coração do sistema. Toda mudança de estado passa por aqui
@@ -42,43 +49,83 @@ public sealed class AccessRequestService(
 
     private DateTime Now => clock.GetUtcNow().UtcDateTime;
 
+    // ------------------------------------------------------------------ cadastro de pessoas
+
+    /// <summary>
+    /// Encontra a pessoa pelo CPF ou cria o cadastro. Quem já existe mantém o nome cadastrado
+    /// (só a administração edita); uma foto nova substitui a anterior (rosto atualizado).
+    /// </summary>
+    private async Task<Person> ResolvePersonAsync(ClaimsPrincipal user, PersonInput input, PhotoInput photo, CancellationToken ct)
+    {
+        var cpf = Cpf.Normalize(input.Cpf) ?? throw BusinessException.BadRequest("CPF inválido. Confira os 11 números.");
+        if (photo.Bytes is not null && !photo.Consent)
+            throw BusinessException.BadRequest("Confirme que a pessoa foi informada sobre o uso da foto.");
+
+        var person = await db.People.FirstOrDefaultAsync(p => p.Cpf == cpf, ct);
+        if (person is null)
+        {
+            person = new Person
+            {
+                Cpf = cpf,
+                Name = RequireName(input.Name),
+                Phone = Clean(input.Phone, 40),
+                CreatedAtUtc = Now,
+                CreatedByName = user.Name(),
+            };
+            db.People.Add(person);
+        }
+        else if (person.Phone is null && Clean(input.Phone, 40) is { } phone)
+        {
+            person.Phone = phone;
+        }
+
+        if (photo.Bytes is not null)
+            await SetPhotoAsync(person, photo.Bytes, photo.ContentType ?? "image/jpeg", ct);
+        return person;
+    }
+
+    private async Task SetPhotoAsync(Person person, byte[] bytes, string contentType, CancellationToken ct)
+    {
+        var stored = await db.PersonPhotos.FindAsync([person.Id], ct);
+        if (stored is null) db.PersonPhotos.Add(new PersonPhoto { PersonId = person.Id, Bytes = bytes, ContentType = contentType });
+        else { stored.Bytes = bytes; stored.ContentType = contentType; }
+        person.PhotoUpdatedAtUtc = Now;
+        person.ConsentAtUtc = Now;
+    }
+
+    /// <summary>Grava, tratando a corrida de dois cadastros do mesmo CPF ao mesmo tempo.</summary>
+    private async Task SaveNewAsync(CancellationToken ct)
+    {
+        try { await db.SaveChangesAsync(ct); }
+        catch (DbUpdateException ex) when (IsUniqueViolation(ex))
+        {
+            throw BusinessException.Conflict("Esse CPF acabou de ser cadastrado por outra pessoa. Busque o CPF de novo.");
+        }
+    }
+
     // ------------------------------------------------------------------ portaria → consultório
 
     public async Task<AccessRequestDto> CreateWalkInAsync(
-        ClaimsPrincipal user, Guid officeId, VisitorInput input, byte[] photo, string contentType, CancellationToken ct)
+        ClaimsPrincipal user, Guid officeId, PersonInput input, string? notes, PhotoInput photo, CancellationToken ct)
     {
         if (!user.IsPortaria()) throw BusinessException.Forbidden("Só a portaria pode pedir liberação.");
         var office = await ActiveOfficeAsync(officeId, ct);
-        var name = RequireName(input.Name);
+        var person = await ResolvePersonAsync(user, input, photo, ct);
+        if (person.PhotoUpdatedAtUtc is null) throw BusinessException.BadRequest("Tire a foto da pessoa — é ela que abre a catraca.");
 
-        var request = new AccessRequest
-        {
-            OfficeId = office.Id,
-            Office = office,
-            Origin = RequestOrigin.Portaria,
-            Status = RequestStatus.Pending,
-            VisitorName = name,
-            Document = Clean(input.Document, 40),
-            Phone = Clean(input.Phone, 40),
-            Notes = Clean(input.Notes, 500),
-            Photo = photo,
-            PhotoContentType = contentType,
-            // A portaria declara que informou o visitante sobre o uso da foto (aviso na tela).
-            ConsentAtUtc = Now,
-            ValidFromUtc = Now,
-            ValidUntilUtc = Now.AddHours(_o.WalkInValidityHours),
-            CreatedByUserId = user.Id(),
-            CreatedByName = user.Name(),
-        };
+        var request = NewRequest(office, person, RequestOrigin.Portaria, user, notes);
+        request.Status = RequestStatus.Pending;
+        request.ValidFromUtc = Now;
+        request.ValidUntilUtc = Now.AddHours(_o.WalkInValidityHours);
         db.AccessRequests.Add(request);
         var msg = AddMessage(office.Id, user.Id(), MessageKind.AccessRequest,
-            $"{name} está na portaria e pediu para subir.", request.Id);
-        await db.SaveChangesAsync(ct);
+            $"{person.Name} está na portaria e pediu para subir.", request.Id);
+        await SaveNewAsync(ct);
 
         await PublishAsync(request, msg);
         notifier.Push(new PushNotice(office.Id, PushAudience.Office,
-            "Visitante na portaria", $"{name} aguarda liberação. Toque para liberar ou recusar.",
-            $"req-{request.Id}", RequireInteraction: true));
+            "Visitante na portaria", $"{person.Name} aguarda liberação. Toque para liberar ou recusar.",
+            $"req-{request.Id}", RequireInteraction: true, Urgent: true));
         return request.ToDto();
     }
 
@@ -103,10 +150,6 @@ public sealed class AccessRequestService(
             request.ValidUntilUtc = Now.AddHours(_o.WalkInValidityHours);
             Enqueue(request, BridgeCommandType.RegisterVisitor);
         }
-        else
-        {
-            PurgePhoto(request);
-        }
         Touch(request);
 
         var text = approve
@@ -120,7 +163,7 @@ public sealed class AccessRequestService(
         notifier.Push(new PushNotice(request.OfficeId, PushAudience.Portaria,
             approve ? $"Liberado: {request.VisitorName}" : $"Recusado: {request.VisitorName}",
             $"{request.Office!.Name}" + (request.DecisionNote is { } dn ? $" — {dn}" : ""),
-            $"req-{request.Id}", RequireInteraction: false));
+            $"req-{request.Id}", RequireInteraction: false, Urgent: true));
         if (approve) dispatcher.Kick();
         return request.ToDto();
     }
@@ -128,12 +171,11 @@ public sealed class AccessRequestService(
     // ------------------------------------------------------------------ pré-cadastro
 
     public async Task<AccessRequestDto> CreatePreRegistrationAsync(
-        ClaimsPrincipal user, VisitorInput input, DateTime validFromUtc, DateTime validUntilUtc,
-        byte[]? photo, string? contentType, CancellationToken ct)
+        ClaimsPrincipal user, PersonInput input, string? notes, DateTime validFromUtc, DateTime validUntilUtc,
+        PhotoInput photo, CancellationToken ct)
     {
         var officeId = user.OfficeId() ?? throw BusinessException.Forbidden("Pré-cadastro é feito pelo consultório.");
         var office = await ActiveOfficeAsync(officeId, ct);
-        var name = RequireName(input.Name);
         validFromUtc = DateTime.SpecifyKind(validFromUtc, DateTimeKind.Utc);
         validUntilUtc = DateTime.SpecifyKind(validUntilUtc, DateTimeKind.Utc);
 
@@ -144,43 +186,31 @@ public sealed class AccessRequestService(
         if (validUntilUtc - validFromUtc > TimeSpan.FromDays(_o.PreRegistrationMaxSpanDays))
             throw BusinessException.BadRequest($"A validade máxima é de {_o.PreRegistrationMaxSpanDays} dias.");
 
-        var request = new AccessRequest
-        {
-            OfficeId = office.Id,
-            Office = office,
-            Origin = RequestOrigin.PreRegistration,
-            VisitorName = name,
-            Document = Clean(input.Document, 40),
-            Phone = Clean(input.Phone, 40),
-            Notes = Clean(input.Notes, 500),
-            ValidFromUtc = validFromUtc,
-            ValidUntilUtc = validUntilUtc,
-            CreatedByUserId = user.Id(),
-            CreatedByName = user.Name(),
-            DecidedByUserId = user.Id(),
-            DecidedByName = user.Name(),
-            DecidedAtUtc = Now,
-        };
+        var person = await ResolvePersonAsync(user, input, photo, ct);
+        var request = NewRequest(office, person, RequestOrigin.PreRegistration, user, notes);
+        request.ValidFromUtc = validFromUtc;
+        request.ValidUntilUtc = validUntilUtc;
+        request.DecidedByUserId = user.Id();
+        request.DecidedByName = user.Name();
+        request.DecidedAtUtc = Now;
 
         string text;
-        if (photo is not null)
+        if (person.PhotoUpdatedAtUtc is not null)
         {
+            // Foto nova agora, ou a do cadastro de uma visita anterior: entra direto.
             request.Status = RequestStatus.Approved;
-            request.Photo = photo;
-            request.PhotoContentType = contentType;
-            request.ConsentAtUtc = Now;
             Enqueue(request, BridgeCommandType.RegisterVisitor);
-            text = $"Pré-cadastro: {name} — {Window(request)}. Entra direto pela catraca.";
+            text = $"Pré-cadastro: {person.Name} — {Window(request)}. Entra direto pela catraca.";
         }
         else
         {
             request.Status = RequestStatus.AwaitingPhoto;
             request.SelfieToken = NewToken();
-            text = $"Pré-cadastro: {name} — {Window(request)}. Aguardando a foto do visitante pelo link.";
+            text = $"Pré-cadastro: {person.Name} — {Window(request)}. Aguardando a foto do visitante pelo link.";
         }
         db.AccessRequests.Add(request);
         var msg = AddMessage(office.Id, user.Id(), MessageKind.System, text, request.Id);
-        await db.SaveChangesAsync(ct);
+        await SaveNewAsync(ct);
 
         await PublishAsync(request, msg);
         if (request.Status == RequestStatus.Approved) dispatcher.Kick();
@@ -198,10 +228,9 @@ public sealed class AccessRequestService(
     {
         if (!consent) throw BusinessException.BadRequest("Para entrar pelo reconhecimento facial, é preciso concordar com o uso da foto.");
         var request = await SelfieRequestAsync(token, ct);
+        var person = request.Person ?? throw BusinessException.NotFound("Link inválido, vencido ou já usado.");
 
-        request.Photo = photo;
-        request.PhotoContentType = contentType;
-        request.ConsentAtUtc = Now;
+        await SetPhotoAsync(person, photo, contentType, ct);
         request.SelfieToken = null; // link de uso único
         request.Status = RequestStatus.Approved;
         Enqueue(request, BridgeCommandType.RegisterVisitor);
@@ -214,6 +243,37 @@ public sealed class AccessRequestService(
         dispatcher.Kick();
     }
 
+    // ------------------------------------------------------------------ saída (regra 2)
+
+    /// <summary>Regra 2: o consultório libera a saída — a face vai para as leitoras de saída.</summary>
+    public async Task<AccessRequestDto> ReleaseExitAsync(ClaimsPrincipal user, Guid requestId, CancellationToken ct)
+    {
+        var request = await LoadAsync(requestId, ct);
+        if (!(user.OfficeId() == request.OfficeId || user.Role() == UserRole.Admin))
+            throw BusinessException.Forbidden("Só o consultório pode liberar a saída.");
+        if (request.Rule != AccessRule.ExitRelease)
+            throw BusinessException.BadRequest("Neste consultório a saída já é liberada junto com a entrada.");
+        if (request.Status != RequestStatus.Approved)
+            throw BusinessException.Conflict(AlreadyHandled(request));
+        if (request.ExitedAtUtc is not null) throw BusinessException.Conflict($"{request.VisitorName} já saiu.");
+        if (request.ExitReleasedAtUtc is not null)
+            throw BusinessException.Conflict($"A saída já foi liberada por {request.ExitReleasedByName}.");
+
+        request.ExitReleasedAtUtc = Now;
+        request.ExitReleasedByName = user.Name();
+        Enqueue(request, BridgeCommandType.AllowExit);
+        Touch(request);
+        var msg = AddMessage(request.OfficeId, user.Id(), MessageKind.System,
+            $"{user.Name()} liberou a saída de {request.VisitorName}.", request.Id);
+        await SaveAsync(ct);
+
+        await PublishAsync(request, msg);
+        notifier.Push(new PushNotice(request.OfficeId, PushAudience.Portaria,
+            $"Saída liberada: {request.VisitorName}", request.Office!.Name, $"req-{request.Id}", false, false));
+        dispatcher.Kick();
+        return request.ToDto();
+    }
+
     // ------------------------------------------------------------------ cancelar
 
     public async Task<AccessRequestDto> CancelAsync(ClaimsPrincipal user, Guid requestId, CancellationToken ct)
@@ -222,10 +282,14 @@ public sealed class AccessRequestService(
         if (!user.CanSeeOffice(request.OfficeId)) throw BusinessException.Forbidden();
         if (request.Status is not (RequestStatus.Pending or RequestStatus.Approved or RequestStatus.AwaitingPhoto))
             throw BusinessException.Conflict(AlreadyHandled(request));
+        // Já dentro do prédio: cancelar tiraria a face da saída e prenderia a pessoa na catraca.
+        if (request.EnteredAtUtc is not null && request.ExitedAtUtc is null)
+            throw BusinessException.Conflict(request.Rule == AccessRule.ExitRelease
+                ? $"{request.VisitorName} já entrou. Use \"Liberar saída\" quando ele puder sair."
+                : $"{request.VisitorName} já entrou; a face sai da leitora sozinha quando ele passar na saída.");
 
         request.Status = RequestStatus.Cancelled;
         request.SelfieToken = null;
-        PurgePhoto(request);
 
         // Se o cadastro ainda não saiu do Portal, basta não enviar; se já saiu, manda remover.
         var unsentRegister = await db.Outbox.FirstOrDefaultAsync(
@@ -264,7 +328,8 @@ public sealed class AccessRequestService(
         if (await db.ProcessedReports.AnyAsync(p => p.Id == report.ReportId)) return; // repetido
         db.ProcessedReports.Add(new ProcessedReport { Id = report.ReportId, ProcessedAtUtc = Now });
 
-        var request = await db.AccessRequests.Include(r => r.Office).FirstOrDefaultAsync(r => r.Id == report.AccessRequestId);
+        var request = await db.AccessRequests.Include(r => r.Office).Include(r => r.Person)
+            .FirstOrDefaultAsync(r => r.Id == report.AccessRequestId);
         if (request is null)
         {
             await db.SaveChangesAsync();
@@ -275,6 +340,7 @@ public sealed class AccessRequestService(
         PushNotice? push = null;
         var name = request.VisitorName;
         var officeName = request.Office!.Name;
+        var at = DateTime.SpecifyKind(report.OccurredAtUtc, DateTimeKind.Utc);
 
         switch (report.Kind)
         {
@@ -284,19 +350,19 @@ public sealed class AccessRequestService(
 
             case BridgeReportKind.Registering:
                 if (request.AccessStatus < AccessStatus.Registering) request.AccessStatus = AccessStatus.Registering;
-                request.AccessMessage = null;
+                request.AccessMessage = Clean(report.Message, 500);
                 break;
 
             case BridgeReportKind.Registered:
+                if (request.AccessStatus is AccessStatus.Registered or AccessStatus.Revoked) break; // reconfirmação
                 request.AccessStatus = AccessStatus.Registered;
                 request.AccessMessage = null;
-                PurgePhoto(request); // missão cumprida: a foto agora só existe no servidor do prédio
                 if (request.Origin == RequestOrigin.Portaria && request.Status == RequestStatus.Approved)
                 {
                     msg = AddMessage(request.OfficeId, null, MessageKind.System,
                         $"Face de {name} cadastrada na catraca. Pode subir.", request.Id);
                     push = new PushNotice(request.OfficeId, PushAudience.Portaria,
-                        $"{name} pode subir", $"Catraca liberada — {officeName}.", $"req-{request.Id}", false);
+                        $"{name} pode subir", $"Catraca liberada — {officeName}.", $"req-{request.Id}", false, true);
                 }
                 else if (request.Origin == RequestOrigin.PreRegistration && request.Status == RequestStatus.Approved)
                 {
@@ -311,7 +377,7 @@ public sealed class AccessRequestService(
                 msg = AddMessage(request.OfficeId, null, MessageKind.System,
                     $"Não foi possível cadastrar {name} na catraca: {request.AccessMessage}", request.Id);
                 push = new PushNotice(request.OfficeId, PushAudience.Both,
-                    $"Falha no cadastro de {name}", request.AccessMessage, $"req-{request.Id}", true);
+                    $"Falha no cadastro de {name}", request.AccessMessage, $"req-{request.Id}", true, true);
                 break;
 
             case BridgeReportKind.Revoked:
@@ -319,16 +385,30 @@ public sealed class AccessRequestService(
                 break;
 
             case BridgeReportKind.Entered:
-                if (request.EnteredAtUtc is null)
-                {
-                    request.EnteredAtUtc = DateTime.SpecifyKind(report.OccurredAtUtc, DateTimeKind.Utc);
-                    var where = string.IsNullOrWhiteSpace(report.Where) ? "" : $" ({report.Where})";
-                    msg = AddMessage(request.OfficeId, null, MessageKind.System,
-                        $"{name} entrou às {Local(request.EnteredAtUtc.Value):HH:mm}{where}.", request.Id);
-                    push = new PushNotice(request.OfficeId, PushAudience.Office,
-                        $"{name} entrou", $"Passou pela catraca às {Local(request.EnteredAtUtc.Value):HH:mm}.",
-                        $"req-{request.Id}", false);
-                }
+                if (request.EnteredAtUtc is not null) break;
+                request.EnteredAtUtc = at;
+                if (request.Person is { } p) p.LastVisitAtUtc = at;
+                var turnstileIn = await TurnstileNameAsync(report);
+                AddEvent(request, TurnstileDirection.Entry, report.ControllerId, turnstileIn, at);
+                var whereIn = turnstileIn is null ? "" : $" ({turnstileIn})";
+                var tail = request.Rule == AccessRule.ExitRelease
+                    ? " A saída fica bloqueada até o consultório liberar."
+                    : "";
+                msg = AddMessage(request.OfficeId, null, MessageKind.System,
+                    $"{name} entrou às {Local(at):HH:mm}{whereIn}.{tail}", request.Id);
+                push = new PushNotice(request.OfficeId, PushAudience.Office,
+                    $"{name} entrou", $"Passou pela catraca às {Local(at):HH:mm}.", $"req-{request.Id}", false, false);
+                break;
+
+            case BridgeReportKind.Exited:
+                if (request.ExitedAtUtc is not null) break;
+                request.ExitedAtUtc = at;
+                request.AccessStatus = AccessStatus.Revoked; // a Ponte já tirou a face das leitoras
+                var turnstileOut = await TurnstileNameAsync(report);
+                AddEvent(request, TurnstileDirection.Exit, report.ControllerId, turnstileOut, at);
+                var whereOut = turnstileOut is null ? "" : $" ({turnstileOut})";
+                msg = AddMessage(request.OfficeId, null, MessageKind.System,
+                    $"{name} saiu às {Local(at):HH:mm}{whereOut}. Acesso encerrado.", request.Id);
                 break;
         }
         Touch(request);
@@ -345,15 +425,20 @@ public sealed class AccessRequestService(
     }
 
     /// <summary>Monta o comando para a Ponte (chamado pelo dispatcher na hora de enviar).</summary>
-    public static BridgeCommand BuildCommand(OutboxCommand cmd, AccessRequest r) => new(
-        cmd.Id, cmd.Type, r.Id, r.VisitorName, r.Document,
+    public static BridgeCommand BuildCommand(OutboxCommand cmd, AccessRequest r, IReadOnlyList<Turnstile> turnstiles) => new(
+        cmd.Id, cmd.Type, r.Id, r.VisitorName,
+        r.Document is { Length: 11 } d ? Cpf.Format(d) : r.Document,
         Mapping.Utc(r.ValidFromUtc), Mapping.Utc(r.ValidUntilUtc),
-        HasPhoto: r.Photo is not null,
-        Notes: $"Portaria · {r.Office?.Name}" + (r.Origin == RequestOrigin.PreRegistration ? " · pré-cadastro" : ""));
+        HasPhoto: r.Person?.PhotoUpdatedAtUtc is not null,
+        Notes: $"Portaria · {r.Office?.Name}" + (r.Origin == RequestOrigin.PreRegistration ? " · pré-cadastro" : ""),
+        Rule: r.Rule,
+        EntryControllerIds: turnstiles.Where(t => t.Active && t.Direction == TurnstileDirection.Entry).Select(t => t.Id).ToArray(),
+        ExitControllerIds: turnstiles.Where(t => t.Active && t.Direction == TurnstileDirection.Exit).Select(t => t.Id).ToArray(),
+        ExitAllowed: r.ExitReleasedAtUtc is not null);
 
-    // ------------------------------------------------------------------ rotinas (expiração, LGPD)
+    // ------------------------------------------------------------------ rotinas
 
-    /// <summary>Expira pedidos sem resposta e apaga fotos que não precisam mais existir.</summary>
+    /// <summary>Expira pedidos sem resposta e aplica a retenção do cadastro de pessoas (se configurada).</summary>
     public async Task<int> RunHousekeepingAsync(CancellationToken ct)
     {
         var changed = 0;
@@ -369,7 +454,6 @@ public sealed class AccessRequestService(
                 : $"Pré-cadastro de {r.VisitorName} venceu sem a foto.";
             r.Status = RequestStatus.Expired;
             r.SelfieToken = null;
-            PurgePhoto(r);
             Touch(r);
             var msg = AddMessage(r.OfficeId, null, MessageKind.System, text, r.Id);
             await db.SaveChangesAsync(ct);
@@ -377,12 +461,18 @@ public sealed class AccessRequestService(
             changed++;
         }
 
-        // Teto de retenção: nenhuma foto passa de N horas após o fim da validade, aconteça o que for.
-        var retentionLimit = Now.AddHours(-_o.PhotoMaxRetentionHours);
-        var old = await db.AccessRequests
-            .Where(r => r.Photo != null && r.ValidUntilUtc < retentionLimit)
-            .ToListAsync(ct);
-        foreach (var r in old) { PurgePhoto(r); Touch(r); changed++; }
+        // Retenção opcional (LGPD): quem não volta há N meses tem o cadastro e a foto apagados.
+        if (_o.PeopleRetentionMonths > 0)
+        {
+            var limit = Now.AddMonths(-_o.PeopleRetentionMonths);
+            var idle = await db.People
+                .Where(p => (p.LastVisitAtUtc ?? p.CreatedAtUtc) < limit)
+                .Select(p => p.Id).Take(200).ToListAsync(ct);
+            foreach (var id in idle)
+            {
+                if (await PeopleRules.EraseAsync(db, id, ct)) changed++;
+            }
+        }
 
         // Relatórios processados só servem para deduplicar reenvios recentes.
         var reportLimit = Now.AddDays(-7);
@@ -394,6 +484,23 @@ public sealed class AccessRequestService(
 
     // ------------------------------------------------------------------ auxiliares
 
+    private AccessRequest NewRequest(Office office, Person person, RequestOrigin origin, ClaimsPrincipal user, string? notes) => new()
+    {
+        OfficeId = office.Id,
+        Office = office,
+        Origin = origin,
+        PersonId = person.Id,
+        Person = person,
+        Rule = office.Rule,
+        VisitorName = person.Name,
+        Document = person.Cpf,
+        Phone = person.Phone,
+        Notes = Clean(notes, 500),
+        CreatedByUserId = user.Id(),
+        CreatedByName = user.Name(),
+        CreatedAtUtc = Now,
+    };
+
     private void Enqueue(AccessRequest request, BridgeCommandType type)
     {
         db.Outbox.Add(new OutboxCommand { AccessRequestId = request.Id, Type = type, CreatedAtUtc = Now });
@@ -402,6 +509,24 @@ public sealed class AccessRequestService(
             request.AccessStatus = AccessStatus.Queued;
             request.AccessMessage = null;
         }
+    }
+
+    private void AddEvent(AccessRequest r, TurnstileDirection direction, Guid? turnstileId, string? turnstileName, DateTime at) =>
+        db.AccessEvents.Add(new AccessEvent
+        {
+            PersonId = r.PersonId,
+            AccessRequestId = r.Id,
+            OfficeId = r.OfficeId,
+            Direction = direction,
+            TurnstileId = turnstileId,
+            TurnstileName = turnstileName,
+            OccurredAtUtc = at,
+        });
+
+    private async Task<string?> TurnstileNameAsync(BridgeReport report)
+    {
+        if (report.ControllerId is { } id && await db.Turnstiles.FindAsync(id) is { } t) return t.Name;
+        return string.IsNullOrWhiteSpace(report.Where) ? null : report.Where;
     }
 
     private Message AddMessage(Guid officeId, Guid? senderId, MessageKind kind, string body, Guid? requestId)
@@ -417,6 +542,8 @@ public sealed class AccessRequestService(
 
     private async Task PublishAsync(AccessRequest request, Message? message)
     {
+        if (request.Person is null && request.PersonId is { } pid)
+            request.Person = await db.People.FindAsync(pid);
         await notifier.RequestAsync(request.ToDto());
         if (message is not null)
         {
@@ -435,14 +562,6 @@ public sealed class AccessRequestService(
         }
     }
 
-    private static void PurgePhoto(AccessRequest r)
-    {
-        if (r.Photo is null) return;
-        r.Photo = null;
-        r.PhotoContentType = null;
-        r.PhotoPurgedAtUtc = DateTime.UtcNow;
-    }
-
     private void Touch(AccessRequest r)
     {
         r.UpdatedAtUtc = Now;
@@ -450,7 +569,7 @@ public sealed class AccessRequestService(
     }
 
     private async Task<AccessRequest> LoadAsync(Guid id, CancellationToken ct) =>
-        await db.AccessRequests.Include(r => r.Office).FirstOrDefaultAsync(r => r.Id == id, ct)
+        await db.AccessRequests.Include(r => r.Office).Include(r => r.Person).FirstOrDefaultAsync(r => r.Id == id, ct)
         ?? throw BusinessException.NotFound("Pedido não encontrado.");
 
     private async Task<Office> ActiveOfficeAsync(Guid officeId, CancellationToken ct)
@@ -464,16 +583,16 @@ public sealed class AccessRequestService(
     private async Task<AccessRequest> SelfieRequestAsync(string token, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(token) || token.Length > 64) throw BusinessException.NotFound("Link inválido ou já usado.");
-        var request = await db.AccessRequests.Include(r => r.Office)
+        var request = await db.AccessRequests.Include(r => r.Office).Include(r => r.Person)
             .FirstOrDefaultAsync(r => r.SelfieToken == token && r.Status == RequestStatus.AwaitingPhoto, ct);
         if (request is null || request.ValidUntilUtc < Now) throw BusinessException.NotFound("Link inválido, vencido ou já usado.");
         return request;
     }
 
-    private static string RequireName(string? name)
+    internal static string RequireName(string? name)
     {
         var n = Clean(name, 120);
-        if (n is null || n.Length < 3) throw BusinessException.BadRequest("Informe o nome completo do visitante.");
+        if (n is null || n.Length < 3) throw BusinessException.BadRequest("Informe o nome completo.");
         return n;
     }
 
@@ -482,6 +601,12 @@ public sealed class AccessRequestService(
         if (string.IsNullOrWhiteSpace(value)) return null;
         var v = string.Join(' ', value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
         return v.Length > max ? v[..max] : v;
+    }
+
+    internal static bool IsUniqueViolation(DbUpdateException ex)
+    {
+        var text = ex.InnerException?.Message ?? "";
+        return text.Contains("UNIQUE", StringComparison.OrdinalIgnoreCase) || text.Contains("23505");
     }
 
     private static string AlreadyHandled(AccessRequest r) => r.Status switch
@@ -496,7 +621,7 @@ public sealed class AccessRequestService(
     private static string NewToken() =>
         Convert.ToBase64String(RandomNumberGenerator.GetBytes(24)).Replace('+', '-').Replace('/', '_').TrimEnd('=');
 
-    private static DateTime Local(DateTime utc) => TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(utc, DateTimeKind.Utc), Brasilia);
+    internal static DateTime Local(DateTime utc) => TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(utc, DateTimeKind.Utc), Brasilia);
 
     private static string Window(AccessRequest r)
     {
@@ -511,5 +636,46 @@ public sealed class AccessRequestService(
     {
         try { return TimeZoneInfo.FindSystemTimeZoneById("America/Sao_Paulo"); }
         catch { return TimeZoneInfo.CreateCustomTimeZone("BRT", TimeSpan.FromHours(-3), "BRT", "BRT"); }
+    }
+}
+
+/// <summary>Regras do cadastro de pessoas usadas por mais de um lugar.</summary>
+public static class PeopleRules
+{
+    /// <summary>
+    /// Apaga o cadastro (LGPD: eliminação a pedido ou por retenção). Os pedidos antigos ficam,
+    /// sem nome nem CPF, para o histórico do consultório não ter buracos. Retorna false se a
+    /// pessoa tem acesso em andamento (dentro do prédio ou com liberação vigente).
+    /// </summary>
+    public static async Task<bool> EraseAsync(PortalDbContext db, Guid personId, CancellationToken ct)
+    {
+        var now = DateTime.UtcNow;
+        var active = await db.AccessRequests.AnyAsync(r => r.PersonId == personId
+            && (r.Status == RequestStatus.Pending || r.Status == RequestStatus.AwaitingPhoto
+                || (r.Status == RequestStatus.Approved && r.ExitedAtUtc == null && r.ValidUntilUtc > now)), ct);
+        if (active) return false;
+
+        var requests = await db.AccessRequests.Where(r => r.PersonId == personId).ToListAsync(ct);
+        // As mensagens automáticas do chat citam o nome ("Fulano entrou às 14:32"): tira também.
+        var ids = requests.Select(r => r.Id).ToList();
+        var messages = await db.Messages.Where(m => m.AccessRequestId != null && ids.Contains(m.AccessRequestId.Value)).ToListAsync(ct);
+        foreach (var m in messages)
+        {
+            var name = requests.First(r => r.Id == m.AccessRequestId).VisitorName;
+            if (name.Length > 0) m.Body = m.Body.Replace(name, "(cadastro apagado)");
+        }
+        foreach (var r in requests)
+        {
+            r.VisitorName = "(cadastro apagado)";
+            r.Document = null;
+            r.Phone = null;
+            r.PersonId = null;
+            r.Version = Guid.NewGuid();
+        }
+        await db.AccessEvents.Where(e => e.PersonId == personId).ExecuteUpdateAsync(s => s.SetProperty(e => e.PersonId, (Guid?)null), ct);
+        var person = await db.People.FindAsync([personId], ct);
+        if (person is not null) db.People.Remove(person);
+        await db.SaveChangesAsync(ct);
+        return true;
     }
 }

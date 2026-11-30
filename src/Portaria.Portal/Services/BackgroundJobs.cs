@@ -57,9 +57,10 @@ public sealed class BridgeDispatcher(
         if (pending.Count == 0) return 0;
 
         var ids = pending.Select(p => p.AccessRequestId).Distinct().ToList();
-        var requests = await db.AccessRequests.Include(r => r.Office)
+        var requests = await db.AccessRequests.Include(r => r.Office).Include(r => r.Person)
             .Where(r => ids.Contains(r.Id))
             .ToDictionaryAsync(r => r.Id, ct);
+        var turnstiles = await db.Turnstiles.AsNoTracking().ToListAsync(ct);
 
         var sent = 0;
         foreach (var cmd in pending)
@@ -70,7 +71,7 @@ public sealed class BridgeDispatcher(
                 continue;
             }
             await hub.Clients.Group(BridgeHub.Group)
-                .SendAsync(BridgeHubRoutes.ReceiveCommand, AccessRequestService.BuildCommand(cmd, request), ct);
+                .SendAsync(BridgeHubRoutes.ReceiveCommand, AccessRequestService.BuildCommand(cmd, request, turnstiles), ct);
             cmd.LastSentAtUtc = now;
             sent++;
         }

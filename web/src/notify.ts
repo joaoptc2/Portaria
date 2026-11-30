@@ -35,7 +35,14 @@ export function beep(kind: 'urgent' | 'soft' = 'soft') {
 }
 
 let blinkTimer: number | undefined
-const baseTitle = document.title
+let baseTitle = document.title
+
+/** "(3) Portaria" na aba do navegador quando há não lidas. */
+export function setTitleCount(count: number) {
+  const clean = baseTitle.replace(/^\(\d+\+?\)\s*/, '')
+  baseTitle = count > 0 ? `(${count > 99 ? '99+' : count}) ${clean}` : clean
+  if (!blinkTimer) document.title = baseTitle
+}
 
 /** Pisca o título da aba até a pessoa voltar para ela. */
 export function blinkTitle(text: string) {
@@ -48,6 +55,7 @@ export function blinkTitle(text: string) {
   const stop = () => {
     if (document.visibilityState !== 'visible') return
     window.clearInterval(blinkTimer)
+    blinkTimer = undefined
     document.title = baseTitle
     document.removeEventListener('visibilitychange', stop)
   }
@@ -76,9 +84,28 @@ export async function pushState(): Promise<PushState> {
     return isIos() && !isStandalone() ? 'needs-install' : 'unsupported'
   }
   if (Notification.permission === 'denied') return 'denied'
-  const reg = await navigator.serviceWorker.ready
+  const reg = await registration()
+  if (!reg) return 'off'
   const sub = await reg.pushManager.getSubscription()
   return sub && Notification.permission === 'granted' ? 'on' : 'off'
+}
+
+/**
+ * O service worker é quem recebe o push. Antes, se ele não tivesse terminado de instalar, o app
+ * esperava para sempre e o aviso "Ativar alertas" nunca aparecia — um dos motivos do push não
+ * chegar. Agora registra se faltar e desiste em 8 s.
+ */
+async function registration(): Promise<ServiceWorkerRegistration | null> {
+  try {
+    const existing = await navigator.serviceWorker.getRegistration()
+    if (!existing) await navigator.serviceWorker.register('/sw.js')
+    return await Promise.race([
+      navigator.serviceWorker.ready,
+      new Promise<null>((r) => setTimeout(() => r(null), 8000)),
+    ])
+  } catch {
+    return null
+  }
 }
 
 function urlBase64ToUint8Array(base64: string) {
@@ -93,7 +120,8 @@ function urlBase64ToUint8Array(base64: string) {
 export async function enablePush(): Promise<PushState> {
   const permission = await Notification.requestPermission()
   if (permission !== 'granted') return permission === 'denied' ? 'denied' : 'off'
-  const reg = await navigator.serviceWorker.ready
+  const reg = await registration()
+  if (!reg) throw new Error('o serviço de notificações do app não iniciou. Recarregue a página e tente de novo.')
   const { publicKey } = await api<{ publicKey: string }>('/api/push/vapid-public-key')
   let sub = await reg.pushManager.getSubscription()
   if (!sub) {
@@ -107,16 +135,16 @@ export async function enablePush(): Promise<PushState> {
 export async function refreshPushSubscription() {
   try {
     if ((await pushState()) !== 'on') return
-    const reg = await navigator.serviceWorker.ready
-    const sub = await reg.pushManager.getSubscription()
+    const reg = await registration()
+    const sub = await reg?.pushManager.getSubscription()
     if (sub) await api('/api/push/subscribe', { method: 'POST', json: sub.toJSON() })
   } catch { /* tenta de novo no próximo login */ }
 }
 
 export async function disablePushForLogout() {
   try {
-    const reg = await navigator.serviceWorker.ready
-    const sub = await reg.pushManager.getSubscription()
+    const reg = await registration()
+    const sub = await reg?.pushManager.getSubscription()
     if (sub) {
       await api('/api/push/unsubscribe', { method: 'POST', json: { endpoint: sub.endpoint } }).catch(() => {})
       await sub.unsubscribe()

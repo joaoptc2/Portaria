@@ -6,10 +6,11 @@ namespace Portaria.Bridge;
 /// <summary>
 /// Executa a fila local contra o AcessoFacial:
 /// <list type="bullet">
-/// <item>Cadastro: na hora certa (início do pré-cadastro menos a antecedência), envia a face e
-/// acompanha até as catracas confirmarem.</item>
-/// <item>Cancelamento: remove das catracas (ou só descarta, se ainda não tinha ido).</item>
-/// <item>Passagens: avisa quando a pessoa passou pela catraca.</item>
+/// <item>Cadastro: na hora certa (início do pré-cadastro menos a antecedência), envia a face às
+/// leitoras certas para a regra do consultório e acompanha até confirmarem.</item>
+/// <item>Passagens: ao ENTRAR, a face sai das leitoras de entrada (não entra de novo); na regra 2
+/// só volta às de saída quando o consultório libera. Ao SAIR, a face é removida de todas.</item>
+/// <item>Cancelamento: remove das leitoras (ou só descarta, se ainda não tinha ido).</item>
 /// </list>
 /// Erros de rede/servidor fora do ar são repetidos com espera crescente; recusa do AcessoFacial
 /// (ex.: foto inválida) é falha definitiva e volta ao consultório como aviso.
@@ -19,12 +20,10 @@ public sealed class CommandProcessor(
     IAcessoFacial facial,
     PortalLink portal,
     IOptions<BridgeSettings> bridgeOptions,
-    IOptions<AcessoFacialSettings> facialOptions,
     TimeProvider clock,
     ILogger<CommandProcessor> logger) : BackgroundService
 {
     private readonly BridgeSettings _o = bridgeOptions.Value;
-    private readonly Guid[] _turnstiles = facialOptions.Value.TurnstileControllerIds;
     private DateTime _lastEntriesCheck = DateTime.MinValue;
     private DateTime _lastPrune = DateTime.MinValue;
 
@@ -32,7 +31,6 @@ public sealed class CommandProcessor(
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        await ValidateTurnstilesAsync(stoppingToken);
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(Math.Max(1, _o.PollSeconds)));
         do
         {
@@ -53,22 +51,37 @@ public sealed class CommandProcessor(
             switch (item.Command.Type)
             {
                 case BridgeCommandType.RevokeVisitor: await RevokeAsync(item, ct); break;
+                case BridgeCommandType.AllowExit: await AllowExitAsync(item, ct); break;
                 case BridgeCommandType.RegisterVisitor when item.State == CommandState.Waiting: await RegisterAsync(item, ct); break;
                 case BridgeCommandType.RegisterVisitor when item.State == CommandState.Registering: await FollowAsync(item, ct); break;
-                case BridgeCommandType.RegisterVisitor when item.State == CommandState.Registered: ExpireIfOver(item); break;
+                case BridgeCommandType.RegisterVisitor when item.State == CommandState.Registered:
+                    if (item.ControllersDirty) await ApplyControllersAsync(item, ct);
+                    ExpireIfOver(item);
+                    break;
             }
         }
 
         if (Now - _lastEntriesCheck >= TimeSpan.FromSeconds(_o.EntriesPollSeconds))
         {
             _lastEntriesCheck = Now;
-            await CheckEntriesAsync(ct);
+            await CheckPassagesAsync(ct);
         }
         if (Now - _lastPrune >= TimeSpan.FromHours(6))
         {
             _lastPrune = Now;
             store.PruneDone(_o.KeepDoneDays);
         }
+    }
+
+    /// <summary>Leitoras em que a face deve estar agora, pela regra e pelo que já aconteceu.</summary>
+    internal static Guid[] DesiredControllers(StoredCommand item)
+    {
+        var entry = item.Command.EntryControllerIds ?? [];
+        var exit = item.Command.ExitControllerIds ?? [];
+        if (item.ExitedAtUtc is not null) return [];
+        var exitOpen = item.Command.Rule == AccessRule.SingleUse || item.ExitAllowed;
+        if (item.EnteredAtUtc is not null) return exitOpen ? exit : []; // entrou: não entra de novo
+        return exitOpen ? [.. entry, .. exit] : entry;
     }
 
     private async Task RegisterAsync(StoredCommand item, CancellationToken ct)
@@ -83,6 +96,12 @@ public sealed class CommandProcessor(
         {
             Finish(item, item.LastError ?? "sem foto");
             Report(cmd, BridgeReportKind.Failed, "A foto não chegou ao servidor do prédio. Cadastre de novo com uma foto.");
+            return;
+        }
+        if ((cmd.EntryControllerIds ?? []).Length == 0)
+        {
+            Finish(item, "sem leitora de entrada");
+            Report(cmd, BridgeReportKind.Failed, "Nenhuma leitora de ENTRADA cadastrada. A administração precisa cadastrar as catracas.");
             return;
         }
 
@@ -102,10 +121,12 @@ public sealed class CommandProcessor(
         try
         {
             var remoteId = await facial.CreateVisitorAsync(cmd.VisitorName, cmd.Document, cmd.Notes, cmd.ValidUntilUtc,
-                _turnstiles, item.Photo, item.PhotoContentType ?? "image/jpeg", ct);
+                DesiredControllers(item), item.Photo, item.PhotoContentType ?? "image/jpeg", ct);
             item.RemoteVisitorId = remoteId;
             item.State = CommandState.Registering;
             item.RegisteringSinceUtc = Now;
+            item.LastEventUtc = Now.AddMinutes(-1); // passagens anteriores ao cadastro não contam
+            item.Attempts = 0;
             item.LastError = null;
             store.Update(item);
             Report(cmd, BridgeReportKind.Registering, null);
@@ -150,7 +171,7 @@ public sealed class CommandProcessor(
                 default:
                     if (!item.SlowWarned && Now - (item.RegisteringSinceUtc ?? Now) > TimeSpan.FromMinutes(_o.SlowSyncWarningMinutes))
                     {
-                        // Não é falha: o AcessoFacial continua tentando (catraca offline, por exemplo).
+                        // Não é falha: o AcessoFacial continua tentando (leitora offline, por exemplo).
                         item.SlowWarned = true;
                         store.Update(item);
                         Report(cmd, BridgeReportKind.Registering,
@@ -163,6 +184,103 @@ public sealed class CommandProcessor(
         {
             logger.LogWarning("Não foi possível consultar o andamento de {Name}: {Reason}", cmd.VisitorName, ex.Message);
         }
+    }
+
+    /// <summary>
+    /// Olha as passagens de quem está cadastrado. Entrada → tira das leitoras de entrada.
+    /// Saída → remove a face de todas e encerra.
+    /// </summary>
+    private async Task CheckPassagesAsync(CancellationToken ct)
+    {
+        var watch = store.Active().Where(c =>
+            c.Command.Type == BridgeCommandType.RegisterVisitor &&
+            c.State is CommandState.Registered or CommandState.Registering &&
+            c.RemoteVisitorId is not null && c.ExitedAtUtc is null);
+        foreach (var item in watch)
+        {
+            try
+            {
+                var entries = await facial.GetEntriesAsync(item.RemoteVisitorId!.Value, ct);
+                var entrySet = (item.Command.EntryControllerIds ?? []).ToHashSet();
+                var exitSet = (item.Command.ExitControllerIds ?? []).ToHashSet();
+                var fresh = entries
+                    .Select(e => e with { TimestampUtc = DateTime.SpecifyKind(e.TimestampUtc, DateTimeKind.Utc) })
+                    .Where(e => item.LastEventUtc is null || e.TimestampUtc > item.LastEventUtc)
+                    .OrderBy(e => e.TimestampUtc);
+
+                foreach (var e in fresh)
+                {
+                    item.LastEventUtc = e.TimestampUtc;
+                    if (entrySet.Contains(e.ControllerId) && item.EnteredAtUtc is null)
+                    {
+                        item.EnteredAtUtc = e.TimestampUtc;
+                        item.ControllersDirty = true;
+                        Report(item.Command, BridgeReportKind.Entered, null, e.TimestampUtc, e.ControllerName, e.ControllerId);
+                    }
+                    else if (exitSet.Contains(e.ControllerId))
+                    {
+                        item.ExitedAtUtc = e.TimestampUtc;
+                        Report(item.Command, BridgeReportKind.Exited, null, e.TimestampUtc, e.ControllerName, e.ControllerId);
+                        break;
+                    }
+                }
+                store.Update(item);
+
+                if (item.ExitedAtUtc is not null) await RemoveAfterExitAsync(item, ct);
+                else if (item.ControllersDirty) await ApplyControllersAsync(item, ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogDebug("Consulta de passagens falhou para {Name}: {Reason}", item.Command.VisitorName, ex.Message);
+            }
+        }
+    }
+
+    /// <summary>Leva ao AcessoFacial o conjunto de leitoras que a regra pede agora (tenta de novo no próximo ciclo se falhar).</summary>
+    private async Task ApplyControllersAsync(StoredCommand item, CancellationToken ct)
+    {
+        try
+        {
+            await facial.SetVisitorControllersAsync(item.RemoteVisitorId!.Value, DesiredControllers(item), ct);
+            item.ControllersDirty = false;
+            store.Update(item);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning("Não foi possível trocar as leitoras de {Name} ({Reason}); tenta de novo em seguida.", item.Command.VisitorName, ex.Message);
+        }
+    }
+
+    private async Task RemoveAfterExitAsync(StoredCommand item, CancellationToken ct)
+    {
+        try
+        {
+            await facial.RevokeAsync(item.RemoteVisitorId!.Value, ct);
+            Finish(item, "saiu");
+            logger.LogInformation("{Name} saiu; face removida das leitoras.", item.Command.VisitorName);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Fica marcado como "saiu"; a remoção é tentada de novo no próximo ciclo.
+            item.ControllersDirty = true;
+            store.Update(item);
+            logger.LogWarning("Falha ao remover {Name} depois da saída ({Reason}); tenta de novo.", item.Command.VisitorName, ex.Message);
+        }
+    }
+
+    /// <summary>Regra 2: o consultório liberou a saída.</summary>
+    private async Task AllowExitAsync(StoredCommand allow, CancellationToken ct)
+    {
+        var reg = store.ForRequest(allow.Command.AccessRequestId)
+            .FirstOrDefault(c => c.Command.Type == BridgeCommandType.RegisterVisitor && c.State != CommandState.Done);
+        if (reg is not null && !reg.ExitAllowed)
+        {
+            reg.ExitAllowed = true;
+            reg.ControllersDirty = reg.RemoteVisitorId is not null; // ainda não cadastrado: vai certo no cadastro
+            store.Update(reg);
+            if (reg.ControllersDirty) await ApplyControllersAsync(reg, ct);
+        }
+        Finish(allow, null);
     }
 
     private async Task RevokeAsync(StoredCommand revoke, CancellationToken ct)
@@ -196,52 +314,6 @@ public sealed class CommandProcessor(
         store.Update(item);
     }
 
-    private async Task CheckEntriesAsync(CancellationToken ct)
-    {
-        var watch = store.Active().Where(c =>
-            c.Command.Type == BridgeCommandType.RegisterVisitor &&
-            c.State is CommandState.Registered or CommandState.Registering &&
-            c.RemoteVisitorId is not null && c.EnteredAtUtc is null);
-        foreach (var item in watch)
-        {
-            try
-            {
-                var entries = await facial.GetEntriesAsync(item.RemoteVisitorId!.Value, ct);
-                var first = entries.OrderBy(e => e.TimestampUtc).FirstOrDefault();
-                if (first is null) continue;
-                item.EnteredAtUtc = DateTime.SpecifyKind(first.TimestampUtc, DateTimeKind.Utc);
-                store.Update(item);
-                Report(item.Command, BridgeReportKind.Entered, null, item.EnteredAtUtc.Value, first.ControllerName);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                logger.LogDebug("Consulta de passagens falhou para {Name}: {Reason}", item.Command.VisitorName, ex.Message);
-            }
-        }
-    }
-
-    private async Task ValidateTurnstilesAsync(CancellationToken ct)
-    {
-        if (_turnstiles.Length == 0)
-        {
-            logger.LogError("AcessoFacial:TurnstileControllerIds está vazio — nenhum cadastro poderá ser feito. Informe os Ids das catracas.");
-            return;
-        }
-        try
-        {
-            var known = (await facial.ListControllersAsync(ct)).ToDictionary(c => c.Id);
-            foreach (var id in _turnstiles)
-            {
-                if (known.TryGetValue(id, out var c)) logger.LogInformation("Catraca configurada: {Name}.", c.Name);
-                else logger.LogError("Catraca {Id} não existe no AcessoFacial. Confira AcessoFacial:TurnstileControllerIds.", id);
-            }
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            logger.LogWarning("Não foi possível conferir as catracas agora ({Reason}). Segue tentando nos cadastros.", ex.Message);
-        }
-    }
-
     // ------------------------------------------------------------------ auxiliares
 
     private void Finish(StoredCommand item, string? note)
@@ -249,6 +321,7 @@ public sealed class CommandProcessor(
         item.State = CommandState.Done;
         item.Photo = null;
         item.PhotoContentType = null;
+        item.ControllersDirty = false;
         item.LastError = note;
         store.Update(item);
     }
@@ -264,9 +337,9 @@ public sealed class CommandProcessor(
             item.Command.VisitorName, ex.Message, (int)wait.TotalSeconds);
     }
 
-    private void Report(BridgeCommand cmd, BridgeReportKind kind, string? message, DateTime? at = null, string? where = null)
+    private void Report(BridgeCommand cmd, BridgeReportKind kind, string? message, DateTime? at = null, string? where = null, Guid? controllerId = null)
     {
-        store.EnqueueReport(new BridgeReport(Guid.NewGuid(), cmd.AccessRequestId, kind, message, at ?? Now, where));
+        store.EnqueueReport(new BridgeReport(Guid.NewGuid(), cmd.AccessRequestId, kind, message, at ?? Now, where, controllerId));
         portal.Kick();
     }
 

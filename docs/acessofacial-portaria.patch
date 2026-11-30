@@ -1,4 +1,4 @@
-From 7f4b90f08dbb58013945512f45da4d68fb5cd3c7 Mon Sep 17 00:00:00 2001
+From e8287e05184f2ca3d602e7e50a2ad74f379876e5 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 30 Nov 2026 09:38:12 -0300
 Subject: [PATCH] Visitante com face e validade para o sistema Portaria
@@ -6,24 +6,26 @@ MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
-Novo endpoint api/portaria/visitors (criar, status, revogar) usado pela Ponte
-do repositório Portaria. UserSyncService passa a cadastrar a face quando o
-visitante tem foto (antes, visitante era sempre sem face/QR).
+Novo endpoint api/portaria/visitors (criar, status, passagens, trocar portas,
+revogar) usado pela Ponte do repositório Portaria. UserSyncService passa a
+cadastrar a face quando o visitante tem foto (antes, visitante era sempre
+sem face/QR). A troca de portas permite as regras de entrada/saída do prédio
+(entrou -> só pode sair; saída só com liberação do consultório).
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01YNgWz7LVzjGkFymh4yYJbg
 ---
- .../Controllers/PortariaVisitorsController.cs | 204 ++++++++++++++++++
+ .../Controllers/PortariaVisitorsController.cs | 241 ++++++++++++++++++
  .../Services/UserSyncService.cs               |   5 +-
- 2 files changed, 207 insertions(+), 2 deletions(-)
+ 2 files changed, 244 insertions(+), 2 deletions(-)
  create mode 100644 HospitalAccess.Api/Controllers/PortariaVisitorsController.cs
 
 diff --git a/HospitalAccess.Api/Controllers/PortariaVisitorsController.cs b/HospitalAccess.Api/Controllers/PortariaVisitorsController.cs
 new file mode 100644
-index 0000000..1f57f15
+index 0000000..b945484
 --- /dev/null
 +++ b/HospitalAccess.Api/Controllers/PortariaVisitorsController.cs
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,241 @@
 +using HospitalAccess.Api.Services;
 +using HospitalAccess.Domain.Entities;
 +using HospitalAccess.Domain.Enums;
@@ -154,7 +156,8 @@ index 0000000..1f57f15
 +        string overall;
 +        if (visitor.RevokedAtUtc is not null) overall = "revoked";
 +        else if (statuses.Any(s => s.State == nameof(SyncState.Failed) && s.NextRetryAtUtc is null)) overall = "failed";
-+        else if (desired.Count > 0 && desired.All(c => statuses.Any(s => s.ControllerId == c && s.State == nameof(SyncState.Synced))))
++        // Conjunto vazio (regra "saída só com liberação", depois da entrada) também é "em dia".
++        else if (desired.All(c => statuses.Any(s => s.ControllerId == c && s.State == nameof(SyncState.Synced))))
 +            overall = "synced";
 +        else overall = "pending";
 +
@@ -191,6 +194,42 @@ index 0000000..1f57f15
 +            .Select(l => new { l.TimestampUtc, l.ControllerId, l.ControllerName })
 +            .ToListAsync(ct);
 +        return Ok(entries);
++    }
++
++    public record SetControllersRequest(Guid[]? ControllerIds);
++
++    /// <summary>
++    /// Troca as portas em que o visitante tem face. Usado pelas regras do sistema Portaria:
++    /// depois que a pessoa ENTRA, a Ponte tira as leitoras de entrada (não entra de novo) e deixa
++    /// só as de saída — ou nenhuma, até o consultório liberar a saída. Portas que saem do conjunto
++    /// são removidas do aparelho pelo próprio <c>UserSyncService</c> (revogação por permissão).
++    /// Lista vazia é válida: a pessoa fica sem face em nenhuma leitora, mas o cadastro continua.
++    /// </summary>
++    [HttpPut("{id:guid}/controllers")]
++    public async Task<IActionResult> SetControllers(Guid id, [FromBody] SetControllersRequest request, CancellationToken ct)
++    {
++        var visitor = await _db.Users.Include(u => u.Permissions)
++            .FirstOrDefaultAsync(u => u.Id == id && u.Type == UserType.Visitor, ct);
++        if (visitor is null) return NotFound();
++        if (visitor.RevokedAtUtc is not null) return Conflict("Visitante já revogado.");
++
++        var wanted = (request.ControllerIds ?? []).Distinct().ToHashSet();
++        foreach (var controllerId in wanted)
++        {
++            if (!await _db.Controllers.AnyAsync(c => c.Id == controllerId, ct))
++                return BadRequest($"Controlador {controllerId} não existe.");
++        }
++
++        var toRemove = visitor.Permissions.Where(p => !wanted.Contains(p.ControllerId)).ToList();
++        _db.Permissions.RemoveRange(toRemove); // mesmo padrão do VisitorsController
++        foreach (var p in toRemove) visitor.Permissions.Remove(p);
++        foreach (var controllerId in wanted.Where(c => visitor.Permissions.All(p => p.ControllerId != c)))
++            visitor.Permissions.Add(new AccessPermission { ControllerId = controllerId, TimeGroup = TimeGroupAllocation.ReservedUnrestricted });
++
++        UserAuditLogger.Record(_db, visitor, "Portas alteradas (Portaria)", User.Identity?.Name);
++        await _db.SaveChangesAsync(ct);
++        _syncQueue.EnqueueSync(visitor.Id);
++        return NoContent();
 +    }
 +
 +    /// <summary>Cancela o acesso (consultório cancelou o pré-cadastro): revoga e remove dos aparelhos.</summary>

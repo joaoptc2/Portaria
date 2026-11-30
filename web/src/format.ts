@@ -56,3 +56,24 @@ export function todayInput() {
   const d = new Date()
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
+
+/** Máscara de digitação do CPF: 000.000.000-00 */
+export function maskCpf(v: string) {
+  const d = v.replace(/\D/g, '').slice(0, 11)
+  return d.replace(/^(\d{3})(\d)/, '$1.$2').replace(/^(\d{3})\.(\d{3})(\d)/, '$1.$2.$3').replace(/\.(\d{3})(\d)/, '.$1-$2')
+}
+
+/** Confere os dígitos verificadores (mesma regra do servidor). */
+export function isValidCpf(v: string) {
+  const d = v.replace(/\D/g, '')
+  if (d.length !== 11 || /^(\d)\1{10}$/.test(d)) return false
+  const check = (len: number) => {
+    let sum = 0
+    for (let i = 0; i < len; i++) sum += Number(d[i]) * (len + 1 - i)
+    const rest = sum % 11
+    return rest < 2 ? 0 : 11 - rest
+  }
+  return check(9) === Number(d[9]) && check(10) === Number(d[10])
+}
+
+export const ruleLabel = (r: string) => r === 'ExitRelease' ? 'Saída com liberação do consultório' : 'Uma entrada e uma saída'

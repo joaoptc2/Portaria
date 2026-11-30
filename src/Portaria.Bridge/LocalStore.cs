@@ -9,17 +9,17 @@ public enum CommandState
 {
     /// <summary>Recebido; aguardando a hora (pré-cadastro) ou a vez na fila.</summary>
     Waiting = 0,
-    /// <summary>Enviado ao AcessoFacial; aguardando as catracas confirmarem.</summary>
+    /// <summary>Enviado ao AcessoFacial; aguardando as leitoras confirmarem.</summary>
     Registering = 1,
-    /// <summary>Cadastrado em todas as catracas.</summary>
+    /// <summary>Cadastrado nas leitoras; acompanhando entrada e saída.</summary>
     Registered = 2,
-    /// <summary>Concluído (revogado, falhou de vez, venceu ou foi cancelado antes de executar).</summary>
+    /// <summary>Concluído (saiu, revogado, falhou de vez, venceu ou cancelado antes de executar).</summary>
     Done = 3,
 }
 
 public sealed class StoredCommand
 {
-    public required BridgeCommand Command { get; init; }
+    public required BridgeCommand Command { get; set; }
     public byte[]? Photo { get; set; }
     public string? PhotoContentType { get; set; }
     public CommandState State { get; set; }
@@ -29,6 +29,13 @@ public sealed class StoredCommand
     public DateTime? RegisteringSinceUtc { get; set; }
     public bool SlowWarned { get; set; }
     public DateTime? EnteredAtUtc { get; set; }
+    public DateTime? ExitedAtUtc { get; set; }
+    /// <summary>Regra 2: o consultório já liberou a saída.</summary>
+    public bool ExitAllowed { get; set; }
+    /// <summary>Última passagem já tratada (para não contar a mesma duas vezes).</summary>
+    public DateTime? LastEventUtc { get; set; }
+    /// <summary>As leitoras no AcessoFacial precisam ser trocadas (depois de entrar / ao liberar a saída).</summary>
+    public bool ControllersDirty { get; set; }
     public string? LastError { get; set; }
 }
 
@@ -78,6 +85,19 @@ public sealed class LocalStore
                 created_at TEXT NOT NULL
             );
             """);
+        // Colunas acrescentadas depois da primeira versão (bancos já existentes ganham na partida).
+        AddColumnIfMissing(c, "exited_at", "TEXT NULL");
+        AddColumnIfMissing(c, "exit_allowed", "INTEGER NOT NULL DEFAULT 0");
+        AddColumnIfMissing(c, "last_event", "TEXT NULL");
+        AddColumnIfMissing(c, "controllers_dirty", "INTEGER NOT NULL DEFAULT 0");
+    }
+
+    private static void AddColumnIfMissing(SqliteConnection c, string column, string definition)
+    {
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT 1 FROM pragma_table_info('commands') WHERE name = $n";
+        cmd.Parameters.AddWithValue("$n", column);
+        if (cmd.ExecuteScalar() is null) Exec(c, $"ALTER TABLE commands ADD COLUMN {column} {definition}");
     }
 
     private SqliteConnection Open()
@@ -96,6 +116,7 @@ public sealed class LocalStore
     }
 
     private static string Iso(DateTime d) => DateTime.SpecifyKind(d, DateTimeKind.Utc).ToString("O");
+    private static string? Iso(DateTime? d) => d is { } v ? Iso(v) : null;
     private static DateTime? ParseIso(object v) => v is string s ? DateTime.Parse(s, null, System.Globalization.DateTimeStyles.RoundtripKind) : null;
 
     public bool Exists(Guid commandId)
@@ -118,13 +139,13 @@ public sealed class LocalStore
             using var c = Open();
             var now = Iso(DateTime.UtcNow);
             Exec(c, """
-                INSERT OR IGNORE INTO commands (id, request_id, type, payload, photo, photo_type, state, last_error, received_at, updated_at)
-                VALUES ($id, $req, $type, $payload, $photo, $ptype, $state, $err, $now, $now)
+                INSERT OR IGNORE INTO commands (id, request_id, type, payload, photo, photo_type, state, exit_allowed, last_error, received_at, updated_at)
+                VALUES ($id, $req, $type, $payload, $photo, $ptype, $state, $exit, $err, $now, $now)
                 """,
                 ("$id", s.Command.CommandId.ToString()), ("$req", s.Command.AccessRequestId.ToString()),
                 ("$type", (int)s.Command.Type), ("$payload", JsonSerializer.Serialize(s.Command, Json)),
                 ("$photo", s.Photo), ("$ptype", s.PhotoContentType), ("$state", (int)s.State),
-                ("$err", s.LastError), ("$now", now));
+                ("$exit", s.ExitAllowed ? 1 : 0), ("$err", s.LastError), ("$now", now));
         }
     }
 
@@ -134,17 +155,18 @@ public sealed class LocalStore
         {
             using var c = Open();
             Exec(c, """
-                UPDATE commands SET photo = $photo, photo_type = $ptype, state = $state, remote_id = $remote,
+                UPDATE commands SET payload = $payload, photo = $photo, photo_type = $ptype, state = $state, remote_id = $remote,
                     attempts = $attempts, next_attempt = $next, registering_since = $since, slow_warned = $slow,
-                    entered_at = $entered, last_error = $err, updated_at = $now
+                    entered_at = $entered, exited_at = $exited, exit_allowed = $exit, last_event = $lastev,
+                    controllers_dirty = $dirty, last_error = $err, updated_at = $now
                 WHERE id = $id
                 """,
-                ("$id", s.Command.CommandId.ToString()), ("$photo", s.Photo), ("$ptype", s.PhotoContentType),
+                ("$id", s.Command.CommandId.ToString()), ("$payload", JsonSerializer.Serialize(s.Command, Json)),
+                ("$photo", s.Photo), ("$ptype", s.PhotoContentType),
                 ("$state", (int)s.State), ("$remote", s.RemoteVisitorId?.ToString()), ("$attempts", s.Attempts),
-                ("$next", s.NextAttemptUtc is { } n ? Iso(n) : null),
-                ("$since", s.RegisteringSinceUtc is { } r ? Iso(r) : null),
-                ("$slow", s.SlowWarned ? 1 : 0),
-                ("$entered", s.EnteredAtUtc is { } e ? Iso(e) : null),
+                ("$next", Iso(s.NextAttemptUtc)), ("$since", Iso(s.RegisteringSinceUtc)),
+                ("$slow", s.SlowWarned ? 1 : 0), ("$entered", Iso(s.EnteredAtUtc)), ("$exited", Iso(s.ExitedAtUtc)),
+                ("$exit", s.ExitAllowed ? 1 : 0), ("$lastev", Iso(s.LastEventUtc)), ("$dirty", s.ControllersDirty ? 1 : 0),
                 ("$err", s.LastError), ("$now", Iso(DateTime.UtcNow)));
         }
     }
@@ -163,7 +185,7 @@ public sealed class LocalStore
             using var cmd = c.CreateCommand();
             cmd.CommandText = $"""
                 SELECT payload, photo, photo_type, state, remote_id, attempts, next_attempt, registering_since,
-                       slow_warned, entered_at, last_error
+                       slow_warned, entered_at, last_error, exited_at, exit_allowed, last_event, controllers_dirty
                 FROM commands WHERE {where}
                 """;
             foreach (var (n, v) in args) cmd.Parameters.AddWithValue(n, v ?? DBNull.Value);
@@ -184,6 +206,10 @@ public sealed class LocalStore
                     SlowWarned = r.GetInt32(8) != 0,
                     EnteredAtUtc = ParseIso(r[9]),
                     LastError = r.IsDBNull(10) ? null : r.GetString(10),
+                    ExitedAtUtc = ParseIso(r[11]),
+                    ExitAllowed = r.GetInt32(12) != 0,
+                    LastEventUtc = ParseIso(r[13]),
+                    ControllersDirty = r.GetInt32(14) != 0,
                 });
             }
             return list;

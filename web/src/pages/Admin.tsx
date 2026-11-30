@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { api } from '../api'
 import { useAuth } from '../auth'
 import type { Office, Role, User } from '../types'
+import { Turnstiles } from './Turnstiles'
 import { Dialog, Pill, Spinner, useToast } from '../components/ui'
 
 const roleLabel: Record<Role, string> = { Admin: 'Administrador', Portaria: 'Portaria', Consultorio: 'Consultório' }
@@ -26,19 +27,22 @@ export function Admin() {
         <div><h1>Administração</h1><p className="muted">Consultórios do prédio e quem acessa o sistema.</p></div>
       </div>
 
+      <Turnstiles />
+
       <section className="card">
         <div className="card-head">
           <h2>Consultórios</h2>
-          <button className="btn btn-primary" onClick={() => setEditOffice({ active: true })}>+ Consultório</button>
+          <button className="btn btn-primary" onClick={() => setEditOffice({ active: true, rule: 'SingleUse' })}>+ Consultório</button>
         </div>
         {!offices ? <Spinner /> : (
           <div className="table-wrap">
             <table className="table">
-              <thead><tr><th>Nome</th><th>Andar</th><th>Sala</th><th>Situação</th><th></th></tr></thead>
+              <thead><tr><th>Nome</th><th>Andar</th><th>Sala</th><th>Regra de saída</th><th>Situação</th><th></th></tr></thead>
               <tbody>
                 {offices.map((o) => (
                   <tr key={o.id}>
                     <td><strong>{o.name}</strong></td><td>{o.floor ?? '—'}</td><td>{o.room ?? '—'}</td>
+                    <td>{o.rule === 'ExitRelease' ? <Pill tone="warn">Com liberação</Pill> : <Pill tone="info">1 entrada + 1 saída</Pill>}</td>
                     <td>{o.active ? <Pill tone="ok">Ativo</Pill> : <Pill tone="muted">Desativado</Pill>}</td>
                     <td className="right"><button className="btn btn-sm" onClick={() => setEditOffice(o)}>Editar</button></td>
                   </tr>
@@ -83,7 +87,7 @@ export function Admin() {
 
 function OfficeDialog({ office, onClose, onSaved }: { office: Partial<Office>; onClose: () => void; onSaved: () => void }) {
   const toast = useToast()
-  const [form, setForm] = useState({ name: office.name ?? '', floor: office.floor ?? '', room: office.room ?? '', active: office.active ?? true })
+  const [form, setForm] = useState({ name: office.name ?? '', floor: office.floor ?? '', room: office.room ?? '', active: office.active ?? true, rule: office.rule ?? 'SingleUse' })
   const [error, setError] = useState<string | null>(null)
   const save = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -101,6 +105,17 @@ function OfficeDialog({ office, onClose, onSaved }: { office: Partial<Office>; o
           <label>Andar<input value={form.floor} onChange={(e) => setForm({ ...form, floor: e.target.value })} maxLength={40} placeholder="5º andar" /></label>
           <label>Sala<input value={form.room} onChange={(e) => setForm({ ...form, room: e.target.value })} maxLength={40} placeholder="501" /></label>
         </div>
+        <fieldset className="segmented">
+          <legend>Regra da facial dos visitantes</legend>
+          <label className={form.rule === 'SingleUse' ? 'on' : ''}>
+            <input type="radio" checked={form.rule === 'SingleUse'} onChange={() => setForm({ ...form, rule: 'SingleUse' })} />
+            <span><b>1 entrada + 1 saída.</b> A face abre a entrada uma vez e a saída uma vez; depois é cancelada da leitora.</span>
+          </label>
+          <label className={form.rule === 'ExitRelease' ? 'on' : ''}>
+            <input type="radio" checked={form.rule === 'ExitRelease'} onChange={() => setForm({ ...form, rule: 'ExitRelease' })} />
+            <span><b>Saída com liberação.</b> A face abre a entrada; a saída só abre depois que o consultório clicar em "Liberar saída".</span>
+          </label>
+        </fieldset>
         <label className="check"><input type="checkbox" checked={form.active} onChange={(e) => setForm({ ...form, active: e.target.checked })} /><span>Ativo</span></label>
         {error && <p className="field-error">{error}</p>}
         <div className="dialog-actions"><button type="button" className="btn" onClick={onClose}>Cancelar</button><button className="btn btn-primary">Salvar</button></div>

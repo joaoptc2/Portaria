@@ -93,6 +93,11 @@ builder.Services.AddRateLimiter(o =>
     o.AddPolicy("login", ctx => RateLimitPartition.GetFixedWindowLimiter(
         ctx.Connection.RemoteIpAddress?.ToString() ?? "?",
         _ => new FixedWindowRateLimiterOptions { PermitLimit = 10, Window = TimeSpan.FromMinutes(1) }));
+    // Busca por CPF: por usuário logado, para ninguém varrer CPFs pelo app.
+    var cpfPerMinute = config.GetSection(PortalOptions.Section).Get<PortalOptions>()?.CpfLookupsPerMinute ?? 20;
+    o.AddPolicy("cpf", ctx => RateLimitPartition.GetFixedWindowLimiter(
+        ctx.User.FindFirst(Claims.UserId)?.Value ?? ctx.Connection.RemoteIpAddress?.ToString() ?? "?",
+        _ => new FixedWindowRateLimiterOptions { PermitLimit = cpfPerMinute, Window = TimeSpan.FromMinutes(1) }));
     o.AddPolicy("public", ctx => RateLimitPartition.GetFixedWindowLimiter(
         ctx.Connection.RemoteIpAddress?.ToString() ?? "?",
         _ => new FixedWindowRateLimiterOptions { PermitLimit = 30, Window = TimeSpan.FromMinutes(1) }));
@@ -105,7 +110,9 @@ builder.Services.AddSingleton<BridgeConnectionTracker>();
 builder.Services.AddSingleton(Channel.CreateBounded<PushNotice>(new BoundedChannelOptions(1000) { FullMode = BoundedChannelFullMode.DropOldest }));
 builder.Services.AddSingleton<Notifier>();
 builder.Services.AddSingleton<VapidKeys>();
-builder.Services.AddHostedService<PushSender>();
+builder.Services.AddSingleton<PushSender>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<PushSender>());
+builder.Services.AddSingleton<BridgeRpcClient>();
 builder.Services.AddSingleton<BridgeDispatcher>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<BridgeDispatcher>());
 builder.Services.AddHostedService<HousekeepingService>();
@@ -143,6 +150,10 @@ await using (var scope = app.Services.CreateAsyncScope())
         app.Logger.LogWarning("Administrador inicial '{User}' criado. Troque a senha no primeiro acesso.", admin.Username);
     }
 }
+
+var pushSubject = app.Services.GetRequiredService<IOptions<PushOptions>>().Value.Subject;
+if (pushSubject.Contains("localhost", StringComparison.OrdinalIgnoreCase))
+    app.Logger.LogWarning("Push:Subject = {Subject}. O push do iPhone (Apple) recusa esse valor: use um e-mail real, ex.: mailto:ti@seupredio.com.br.", pushSubject);
 
 if (string.IsNullOrEmpty(app.Services.GetRequiredService<IOptions<BridgeOptions>>().Value.ApiKey))
     app.Logger.LogWarning("Bridge:ApiKey não configurada — a Ponte não conseguirá conectar.");

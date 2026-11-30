@@ -1,4 +1,5 @@
 using Portaria.Bridge;
+using Portaria.Shared;
 
 namespace Portaria.Tests;
 
@@ -6,6 +7,9 @@ namespace Portaria.Tests;
 public sealed class FakeAcessoFacial : IAcessoFacial
 {
     public readonly Dictionary<Guid, (string Name, DateTime ValidUntil, IReadOnlyList<Guid> Controllers)> Visitors = new();
+    /// <summary>Leitoras atuais de cada visitante (muda com SetVisitorControllers).</summary>
+    public readonly Dictionary<Guid, IReadOnlyList<Guid>> CurrentControllers = new();
+    public readonly Dictionary<Guid, RemoteTurnstile> Readers = new();
     public readonly List<Guid> Revoked = new();
     public string NextOverall = "synced";
     public string? NextError;
@@ -20,6 +24,7 @@ public sealed class FakeAcessoFacial : IAcessoFacial
         if (RejectWith is { } r) throw new AcessoFacialRejectedException(r);
         var id = Guid.NewGuid();
         Visitors[id] = (name, validUntilUtc, controllerIds);
+        CurrentControllers[id] = controllerIds.ToList();
         return Task.FromResult(id);
     }
 
@@ -38,6 +43,27 @@ public sealed class FakeAcessoFacial : IAcessoFacial
         return Task.CompletedTask;
     }
 
-    public Task<IReadOnlyList<RemoteController>> ListControllersAsync(CancellationToken ct) =>
-        Task.FromResult<IReadOnlyList<RemoteController>>([]);
+
+    public Task SetVisitorControllersAsync(Guid visitorId, IReadOnlyList<Guid> controllerIds, CancellationToken ct)
+    {
+        if (Down) throw new HttpRequestException("Connection refused");
+        CurrentControllers[visitorId] = controllerIds.ToList();
+        return Task.CompletedTask;
+    }
+
+    public Task<IReadOnlyList<RemoteTurnstile>> ListTurnstilesAsync(CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<RemoteTurnstile>>(Readers.Values.ToList());
+
+    public Task<RemoteTurnstile> SaveTurnstileAsync(SaveTurnstileRequest r, CancellationToken ct)
+    {
+        if (RejectWith is { } msg) throw new AcessoFacialRejectedException(msg);
+        var id = r.Id ?? Guid.NewGuid();
+        var t = new RemoteTurnstile(id, r.Name, r.IpAddress, r.Port, r.SerialNumber, true, DateTime.UtcNow, null);
+        Readers[id] = t;
+        return Task.FromResult(t);
+    }
+
+    public Task DeleteTurnstileAsync(Guid id, CancellationToken ct) { Readers.Remove(id); return Task.CompletedTask; }
+
+    public Task<string> TestTurnstileAsync(Guid id, CancellationToken ct) => Task.FromResult("Leitora respondeu.");
 }

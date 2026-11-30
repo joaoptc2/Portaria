@@ -26,6 +26,8 @@ public static class Endpoints
         MapSelfie(api.MapGroup("/selfie").RequireRateLimiting("public"));
         MapPush(api.MapGroup("/push"));
         MapBridge(api.MapGroup("/bridge"));
+        PeopleEndpoints.Map(api);
+        TurnstileEndpoints.Map(api.MapGroup("/admin/turnstiles").RequireAuthorization(Policies.Admin));
     }
 
     // ------------------------------------------------------------------ login
@@ -136,6 +138,12 @@ public static class Endpoints
         office.Floor = AccessRequestService.Clean(req.Floor, 40);
         office.Room = AccessRequestService.Clean(req.Room, 40);
         office.Active = req.Active;
+        if (req.Rule is not null)
+        {
+            if (!Enum.TryParse<AccessRule>(req.Rule, out var rule) || !Enum.IsDefined(rule))
+                return Results.Problem("Regra de acesso inválida.", statusCode: 400);
+            office.Rule = rule; // vale para os próximos pedidos; os em andamento mantêm a regra do dia
+        }
         return null;
     }
 
@@ -219,7 +227,7 @@ public static class Endpoints
             var messages = rows.Take(pageSize).OrderBy(m => m.Id).Select(m => m.ToDto()).ToList();
 
             var reqIds = messages.Where(m => m.AccessRequestId != null).Select(m => m.AccessRequestId!.Value).Distinct().ToList();
-            var requests = await db.AccessRequests.Include(r => r.Office).Where(r => reqIds.Contains(r.Id)).ToListAsync();
+            var requests = await db.AccessRequests.Include(r => r.Office).Include(r => r.Person).Where(r => reqIds.Contains(r.Id)).ToListAsync();
             return Results.Ok(new MessagesPage(messages, requests.Select(r => r.ToDto()).ToList(), hasMore));
         });
 
@@ -271,15 +279,19 @@ public static class Endpoints
     private static void MapRequests(RouteGroupBuilder api)
     {
         // Pedido da portaria: multipart (foto da webcam).
+        // Pedido da portaria: multipart. A foto é opcional para quem já tem cadastro com foto.
         api.MapPost("/requests", async (
-            [FromForm] Guid officeId, [FromForm] string? visitorName, [FromForm] string? document,
-            [FromForm] string? notes, IFormFile? photo,
+            [FromForm] Guid officeId, [FromForm] string? cpf, [FromForm] string? visitorName, [FromForm] string? phone,
+            [FromForm] string? notes, [FromForm] bool? consent, IFormFile? photo,
             ClaimsPrincipal p, AccessRequestService svc, IOptions<PortalOptions> o, CancellationToken ct) =>
         {
-            var (bytes, type, error) = await PhotoRules.ReadAsync(photo, o.Value.MaxPhotoBytes, ct);
+            var (photoInput, error) = await ReadOptionalPhotoAsync(photo, consent == true, o.Value, ct);
             if (error is not null) return Results.Problem(error, statusCode: 400);
-            return Results.Ok(await svc.CreateWalkInAsync(p, officeId, new VisitorInput(visitorName, document, null, notes), bytes!, type!, ct));
+            return Results.Ok(await svc.CreateWalkInAsync(p, officeId, new PersonInput(cpf, visitorName, phone), notes, photoInput, ct));
         }).RequireAuthorization(Policies.Portaria).DisableAntiforgery();
+
+        api.MapPost("/requests/{id:guid}/release-exit", async (Guid id, ClaimsPrincipal p, AccessRequestService svc, CancellationToken ct) =>
+            Results.Ok(await svc.ReleaseExitAsync(p, id, ct)));
 
         api.MapPost("/requests/{id:guid}/approve", async (Guid id, DecisionRequest? req, ClaimsPrincipal p, AccessRequestService svc, CancellationToken ct) =>
             Results.Ok(await svc.DecideAsync(p, id, true, req?.Note, ct)));
@@ -292,7 +304,7 @@ public static class Endpoints
 
         api.MapGet("/requests/{id:guid}", async (Guid id, ClaimsPrincipal p, PortalDbContext db) =>
         {
-            var r = await db.AccessRequests.Include(x => x.Office).FirstOrDefaultAsync(x => x.Id == id);
+            var r = await db.AccessRequests.Include(x => x.Office).Include(x => x.Person).FirstOrDefaultAsync(x => x.Id == id);
             if (r is null) return Results.NotFound();
             return p.CanSeeOffice(r.OfficeId) ? Results.Ok(r.ToDto()) : Forbidden();
         });
@@ -300,18 +312,20 @@ public static class Endpoints
         api.MapGet("/requests/{id:guid}/photo", async (Guid id, ClaimsPrincipal p, PortalDbContext db, HttpContext http) =>
         {
             var r = await db.AccessRequests.AsNoTracking()
-                .Where(x => x.Id == id).Select(x => new { x.OfficeId, x.Photo, x.PhotoContentType }).FirstOrDefaultAsync();
-            if (r is null || r.Photo is null) return Results.NotFound();
+                .Where(x => x.Id == id).Select(x => new { x.OfficeId, x.PersonId }).FirstOrDefaultAsync();
+            if (r?.PersonId is null) return Results.NotFound();
             if (!p.CanSeeOffice(r.OfficeId)) return Forbidden();
+            var photo = await db.PersonPhotos.AsNoTracking().FirstOrDefaultAsync(x => x.PersonId == r.PersonId);
+            if (photo is null) return Results.NotFound();
             http.Response.Headers.CacheControl = "private, no-store";
-            return Results.File(r.Photo, r.PhotoContentType ?? "image/jpeg");
+            return Results.File(photo.Bytes, photo.ContentType);
         });
 
         // Lista do dia / próximos: portaria vê tudo; consultório, só o dele.
         api.MapGet("/requests", async (string? scope, Guid? officeId, ClaimsPrincipal p, PortalDbContext db, TimeProvider clock) =>
         {
             var now = clock.GetUtcNow().UtcDateTime;
-            var q = db.AccessRequests.Include(r => r.Office).AsQueryable();
+            var q = db.AccessRequests.Include(r => r.Office).Include(r => r.Person).AsQueryable();
             if (!p.IsPortaria()) { var mine = p.OfficeId(); q = q.Where(r => r.OfficeId == mine); }
             else if (officeId is { } oid) q = q.Where(r => r.OfficeId == oid);
 
@@ -321,6 +335,9 @@ public static class Endpoints
                 "upcoming" => q.Where(r => r.Origin == RequestOrigin.PreRegistration && r.ValidUntilUtc >= now
                                            && (r.Status == RequestStatus.Approved || r.Status == RequestStatus.AwaitingPhoto)),
                 "history" => q.Where(r => r.CreatedAtUtc >= now.AddDays(-30)),
+                // quem entrou e ainda não saiu (regra 2: o consultório precisa liberar a saída)
+                "inside" => q.Where(r => r.EnteredAtUtc != null && r.ExitedAtUtc == null && r.Status == RequestStatus.Approved
+                                         && r.ValidUntilUtc >= now.AddHours(-12)),
                 // hoje: tudo que vale hoje ou foi criado hoje
                 _ => q.Where(r => (r.ValidFromUtc < dayEnd && r.ValidUntilUtc >= dayStart) || r.CreatedAtUtc >= dayStart),
             };
@@ -329,20 +346,15 @@ public static class Endpoints
         });
 
         api.MapPost("/preregistrations", async (
-            [FromForm] string? visitorName, [FromForm] string? document, [FromForm] string? phone, [FromForm] string? notes,
-            [FromForm] DateTime validFrom, [FromForm] DateTime validUntil, IFormFile? photo,
+            [FromForm] string? cpf, [FromForm] string? visitorName, [FromForm] string? phone, [FromForm] string? notes,
+            [FromForm] DateTime validFrom, [FromForm] DateTime validUntil, [FromForm] bool? consent, IFormFile? photo,
             ClaimsPrincipal p, AccessRequestService svc, IOptions<PortalOptions> o, CancellationToken ct) =>
         {
-            byte[]? bytes = null; string? type = null;
-            if (photo is not null)
-            {
-                string? error;
-                (bytes, type, error) = await PhotoRules.ReadAsync(photo, o.Value.MaxPhotoBytes, ct);
-                if (error is not null) return Results.Problem(error, statusCode: 400);
-            }
+            var (photoInput, error) = await ReadOptionalPhotoAsync(photo, consent == true, o.Value, ct);
+            if (error is not null) return Results.Problem(error, statusCode: 400);
             return Results.Ok(await svc.CreatePreRegistrationAsync(p,
-                new VisitorInput(visitorName, document, phone, notes),
-                AsUtc(validFrom), AsUtc(validUntil), bytes, type, ct));
+                new PersonInput(cpf, visitorName, phone), notes,
+                AsUtc(validFrom), AsUtc(validUntil), photoInput, ct));
         }).RequireAuthorization(Policies.Consultorio).DisableAntiforgery();
     }
 
@@ -354,12 +366,12 @@ public static class Endpoints
             Results.Ok(await svc.GetSelfieInfoAsync(token, ct)));
 
         selfie.MapPost("/{token}", async (
-            string token, IFormFile? photo, [FromForm] bool consent,
+            string token, IFormFile? photo, [FromForm] bool? consent,
             AccessRequestService svc, IOptions<PortalOptions> o, CancellationToken ct) =>
         {
             var (bytes, type, error) = await PhotoRules.ReadAsync(photo, o.Value.MaxPhotoBytes, ct);
             if (error is not null) return Results.Problem(error, statusCode: 400);
-            await svc.SubmitSelfieAsync(token, bytes!, type!, consent, ct);
+            await svc.SubmitSelfieAsync(token, bytes!, type!, consent == true, ct);
             return Results.NoContent();
         }).DisableAntiforgery();
     }
@@ -388,6 +400,13 @@ public static class Endpoints
             return Results.NoContent();
         }).RequireAuthorization();
 
+        // "Testar notificação": manda um push só para os aparelhos do próprio usuário e diz quantos.
+        push.MapPost("/test", async (ClaimsPrincipal p, PortalDbContext db, PushSender sender, CancellationToken ct) =>
+        {
+            var result = await sender.SendTestAsync(p.Id(), ct);
+            return Results.Ok(result);
+        }).RequireAuthorization();
+
         push.MapPost("/unsubscribe", async (PushSubscribeRequest req, ClaimsPrincipal p, PortalDbContext db) =>
         {
             await db.PushSubscriptions.Where(s => s.Endpoint == req.Endpoint && s.UserId == p.Id()).ExecuteDeleteAsync();
@@ -408,14 +427,24 @@ public static class Endpoints
         {
             if (!BridgeKey.IsValid(http.Request.Headers[BridgeHubRoutes.KeyHeader], o.Value.ApiKey))
                 return Results.Unauthorized();
-            var r = await db.AccessRequests.AsNoTracking().Where(x => x.Id == id)
-                .Select(x => new { x.Photo, x.PhotoContentType }).FirstOrDefaultAsync();
-            if (r?.Photo is null) return Results.NotFound();
-            return Results.File(r.Photo, r.PhotoContentType ?? "image/jpeg");
+            var personId = await db.AccessRequests.AsNoTracking().Where(x => x.Id == id)
+                .Select(x => x.PersonId).FirstOrDefaultAsync();
+            var photo = personId is null ? null
+                : await db.PersonPhotos.AsNoTracking().FirstOrDefaultAsync(x => x.PersonId == personId);
+            if (photo is null) return Results.NotFound();
+            return Results.File(photo.Bytes, photo.ContentType);
         });
     }
 
     // ------------------------------------------------------------------ auxiliares
+
+    private static async Task<(PhotoInput Photo, string? Error)> ReadOptionalPhotoAsync(
+        IFormFile? file, bool consent, PortalOptions o, CancellationToken ct)
+    {
+        if (file is null || file.Length == 0) return (PhotoInput.None, null);
+        var (bytes, type, error) = await PhotoRules.ReadAsync(file, o.MaxPhotoBytes, ct);
+        return error is not null ? (PhotoInput.None, error) : (new PhotoInput(bytes, type, consent), null);
+    }
 
     private static IResult Forbidden() => Results.Problem("Você não tem acesso a este consultório.", statusCode: 403);
 

@@ -22,8 +22,11 @@ public sealed class BridgeSettings
     /// <summary>Intervalo de verificação da fila e do andamento dos cadastros.</summary>
     public int PollSeconds { get; set; } = 5;
 
-    /// <summary>Intervalo de consulta de passagens na catraca (avisar "entrou").</summary>
-    public int EntriesPollSeconds { get; set; } = 20;
+    /// <summary>
+    /// Intervalo de consulta de passagens nas leitoras. Curto porque, depois da entrada, a Ponte
+    /// tira a face das leitoras de entrada (regras do consultório).
+    /// </summary>
+    public int EntriesPollSeconds { get; set; } = 5;
 
     /// <summary>Sem confirmação das catracas depois disso, avisa o consultório (continua tentando).</summary>
     public int SlowSyncWarningMinutes { get; set; } = 3;
@@ -39,12 +42,13 @@ public sealed class AcessoFacialSettings
     /// <summary>API do servidor facial na rede local (ex.: http://192.168.0.10:5000).</summary>
     public string BaseUrl { get; set; } = string.Empty;
 
-    /// <summary>Usuário de sistema no AcessoFacial (perfil Reception basta).</summary>
+    /// <summary>
+    /// Usuário de sistema no AcessoFacial. Perfil Operator: precisa cadastrar visitantes e também
+    /// gerenciar as leitoras (tela de Catracas do Portal). As leitoras de entrada/saída são
+    /// definidas no Portal, não aqui.
+    /// </summary>
     public string Username { get; set; } = string.Empty;
     public string Password { get; set; } = string.Empty;
-
-    /// <summary>Ids dos controladores das catracas do térreo (Configurações → Controladores no AcessoFacial).</summary>
-    public Guid[] TurnstileControllerIds { get; set; } = [];
 
     /// <summary>Aceitar certificado autoassinado do servidor local (só se ele usar HTTPS próprio).</summary>
     public bool AllowInvalidCertificate { get; set; }

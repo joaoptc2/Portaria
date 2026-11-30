@@ -22,7 +22,8 @@ public enum PushAudience
     Both,
 }
 
-public sealed record PushNotice(Guid OfficeId, PushAudience Audience, string Title, string Body, string Tag, bool RequireInteraction);
+/// <param name="Urgent">Push com prioridade alta: o celular entrega na hora mesmo em economia de bateria.</param>
+public sealed record PushNotice(Guid OfficeId, PushAudience Audience, string Title, string Body, string Tag, bool RequireInteraction, bool Urgent = false);
 
 /// <summary>
 /// Entrega eventos ao app: SignalR para quem está com a tela aberta e Web Push (fila em segundo
@@ -114,31 +115,73 @@ public sealed class PushSender(
         var subs = await db.PushSubscriptions.Where(s => userIds.Contains(s.UserId)).ToListAsync(ct);
         if (subs.Count == 0) return;
 
-        var details = await vapid.GetAsync(ct);
-        var payload = JsonSerializer.Serialize(new
+        await DeliverAsync(db, subs, new
         {
             title = notice.Title,
             body = notice.Body,
             tag = notice.Tag,
             requireInteraction = notice.RequireInteraction,
             url = $"/?office={notice.OfficeId}",
-        }, Json);
+        }, notice.Urgent, ct);
+    }
+
+    /// <summary>"Testar notificação": envia aos aparelhos do próprio usuário e diz o que aconteceu.</summary>
+    public async Task<PushTestResult> SendTestAsync(Guid userId, CancellationToken ct)
+    {
+        using var scope = scopes.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<PortalDbContext>();
+        var subs = await db.PushSubscriptions.Where(s => s.UserId == userId).ToListAsync(ct);
+        if (subs.Count == 0)
+            return new PushTestResult(0, 0, ["Nenhum aparelho com alertas ativados para este usuário. Toque em \"Ativar alertas\"."]);
+        return await DeliverAsync(db, subs, new
+        {
+            title = "Teste de notificação",
+            body = "Se você está vendo isto, os alertas estão funcionando neste aparelho.",
+            tag = "teste",
+            requireInteraction = false,
+            url = "/",
+        }, urgent: true, ct);
+    }
+
+    private async Task<PushTestResult> DeliverAsync(PortalDbContext db, List<DbPushSubscription> subs, object message, bool urgent, CancellationToken ct)
+    {
+        var details = await vapid.GetAsync(ct);
+        var payload = JsonSerializer.Serialize(message, Json);
+        var options = new Dictionary<string, object>
+        {
+            ["vapidDetails"] = details,
+            // Urgency: high = o celular entrega na hora, mesmo em economia de bateria (Android/Doze).
+            ["headers"] = new Dictionary<string, object> { ["Urgency"] = urgent ? "high" : "normal" },
+        };
 
         var gone = new List<DbPushSubscription>();
+        var errors = new List<string>();
+        var sent = 0;
         foreach (var sub in subs)
         {
             try
             {
-                await _client.SendNotificationAsync(
-                    new WebPush.PushSubscription(sub.Endpoint, sub.P256dh, sub.Auth), payload, details, ct);
+                await _client.SendNotificationAsync(new WebPush.PushSubscription(sub.Endpoint, sub.P256dh, sub.Auth), payload, options, ct);
+                sent++;
             }
             catch (WebPushException ex) when ((int)ex.StatusCode is 404 or 410)
             {
                 gone.Add(sub); // navegador desinstalou/negou: a inscrição não existe mais
+                errors.Add("Um aparelho não aceita mais alertas (inscrição vencida) e foi removido. Ative de novo nele.");
+            }
+            catch (WebPushException ex)
+            {
+                var host = Uri.TryCreate(sub.Endpoint, UriKind.Absolute, out var u) ? u.Host : "?";
+                var hint = host.Contains("apple") && (int)ex.StatusCode == 403
+                    ? " No iPhone isso costuma ser Push:Subject inválido (use um e-mail real, ex.: mailto:ti@seupredio.com.br)."
+                    : "";
+                logger.LogWarning("Push recusado por {Host}: {Status} {Message}.{Hint}", host, (int)ex.StatusCode, ex.Message, hint);
+                errors.Add($"{host} recusou o envio ({(int)ex.StatusCode}).{hint}");
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                logger.LogDebug(ex, "Push falhou para {Endpoint}.", sub.Endpoint);
+                logger.LogWarning(ex, "Push falhou para {Endpoint}.", sub.Endpoint);
+                errors.Add("Falha de rede ao enviar o alerta.");
             }
         }
         if (gone.Count > 0)
@@ -146,5 +189,8 @@ public sealed class PushSender(
             db.PushSubscriptions.RemoveRange(gone);
             await db.SaveChangesAsync(ct);
         }
+        return new PushTestResult(subs.Count, sent, errors.Distinct().ToList());
     }
 }
+
+public sealed record PushTestResult(int Devices, int Sent, IReadOnlyList<string> Problems);

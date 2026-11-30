@@ -56,33 +56,80 @@ Os consultórios não acessam a rede do servidor facial. Por isso o sistema tem 
 
 ## Fluxos
 
+**Tudo começa pelo CPF.** Todo mundo que entra no prédio fica no cadastro (nome, CPF, foto e
+passagens). Na portaria e no pré-cadastro, a primeira coisa é digitar o CPF:
+
+- **Já cadastrado** → aparecem nome e foto para conferir o rosto; a foto do cadastro é enviada de
+  novo à leitora (ou tira-se outra, se o rosto mudou). Nada de cadastro duplicado.
+- **CPF sem cadastro** → pede nome (e celular, no pré-cadastro) e a foto.
+
+Portaria e consultórios só fazem **busca exata por CPF** (limitada a `Portal:CpfLookupsPerMinute`
+por minuto e registrada no log). A lista de pessoas, o histórico de passagens, editar e apagar
+cadastro ficam só na **Administração → Pessoas**.
+
 **Visitante na portaria**
-1. A portaria escolhe o consultório → **+ Visitante** → foto (webcam ou arquivo) + nome.
+1. A portaria escolhe o consultório → **+ Visitante** → CPF → (cadastro) → foto.
 2. O consultório recebe o cartão com foto e os botões **Liberar entrada / Recusar**, com três
-   bipes, título piscando e push (mesmo com o app fechado).
-3. Ao liberar: a Ponte cadastra a face nas catracas, válida por `Portal:WalkInValidityHours`
-   (padrão 4 h). A portaria recebe **"pode subir"** e, quando a pessoa passa, os dois veem
-   **"entrou às 14:32"**.
+   bipes, aviso na tela, contador e push (mesmo com o app fechado).
+3. Ao liberar: a Ponte cadastra a face nas leitoras conforme a regra do consultório, válida por
+   `Portal:WalkInValidityHours` (padrão 4 h). A portaria recebe **"pode subir"**; os dois veem
+   **"entrou às 14:32"** e **"saiu às 15:10"**.
 4. Sem resposta em `Portal:PendingTimeoutMinutes` (padrão 20 min), o pedido expira.
 
 **Pré-cadastro (não passa pela portaria)**
-1. O consultório informa nome, dia e horário e escolhe: **tirar/anexar a foto agora** ou
-   **enviar um link** para o visitante tirar a selfie (botão de WhatsApp pronto).
+1. O consultório digita o CPF, dia e horário. Quem já tem foto entra com ela; quem não tem
+   recebe um **link** para tirar a selfie (botão de WhatsApp pronto), ou a foto é tirada na hora.
 2. O link é de uso único, pede consentimento e vence com o pré-cadastro.
-3. A Ponte guarda e só envia às catracas `Bridge:LeadTimeMinutes` (padrão 60 min) antes do início
+3. A Ponte guarda e só envia às leitoras `Bridge:LeadTimeMinutes` (padrão 60 min) antes do início
    — o 8190H tem data de *vencimento*, não de início, então quem segura o "a partir de" é a Ponte.
-4. Cancelar antes da hora só descarta; depois de cadastrado, remove das catracas.
+4. Cancelar antes da hora só descarta; depois de cadastrado, remove das leitoras.
+
+## Regras de entrada e saída (por consultório)
+
+O térreo tem leitoras de **entrada** e de **saída** (cadastradas em Administração → Catracas).
+Cada consultório tem uma regra, escolhida no cadastro dele:
+
+| Regra | Entrada | Depois de entrar | Saída |
+| --- | --- | --- | --- |
+| **1. Uma entrada e uma saída** | face nas leitoras de entrada e de saída | sai das leitoras de entrada (não entra de novo) | ao passar na saída, a face é removida de todas |
+| **2. Saída com liberação** | face só nas leitoras de entrada | fica sem leitora nenhuma | o consultório clica **Liberar saída** → face vai para as de saída; ao passar, é removida |
+
+A Ponte acompanha as passagens a cada `Bridge:EntriesPollSeconds` (padrão 5 s) e troca as
+leitoras no AcessoFacial. Quem já entrou não pode ter o acesso cancelado (prenderia na catraca);
+na regra 2, o consultório vê no topo do chat quem está no prédio aguardando a liberação.
+
+## Catracas
+
+Administração → Catracas: cadastrar, editar, testar e excluir leitoras (o cadastro técnico — IP,
+número de série, senha — é feito no AcessoFacial pela Ponte, na hora) e definir o **sentido**
+(entrada/saída). Leitoras que já existiam no AcessoFacial aparecem para vincular. Com a Ponte
+desconectada, a tela avisa e só permite mudar o sentido.
+
+## Notificações
+
+- **Dentro do app**: aviso com quem mandou e o texto, em qualquer tela, que abre a conversa ao
+  tocar (não aparece para a conversa que já está aberta); som; conversa piscando na lista.
+- **Contadores**: não lidas + visitantes aguardando no menu, na aba do navegador ("(3) Portaria")
+  e no ícone do app instalado.
+- **Push** (app fechado/minimizado): enviado com prioridade alta para pedidos de liberação. No
+  menu do usuário: **Ativar alertas neste aparelho** e **Testar notificação** (mostra o que deu
+  errado, se der). No iPhone, só funciona com o app instalado na Tela de Início e com
+  `Push:Subject` sendo um e-mail real (a Apple recusa `localhost`).
 
 Cada consultório só vê o próprio chat, os próprios pedidos e os próprios pré-cadastros
 (conferido no servidor, com teste). Quem libera é o consultório; a portaria pede e cancela.
 
 ## LGPD (foto = dado biométrico)
 
-- Portaria declara que informou o visitante; na selfie, o próprio visitante consente.
-- A foto **sai do Portal** assim que a Ponte confirma o cadastro, ou na hora em caso de recusa,
-  cancelamento ou expiração; teto de `Portal:PhotoMaxRetentionHours` após o fim da validade.
-- A Ponte apaga a cópia local após o cadastro. No AcessoFacial, o visitante é revogado e removido
-  da catraca ao vencer (`VisitorExpirationJob`).
+- O cadastro guarda a foto para as próximas visitas. A portaria declara que informou a pessoa; na
+  selfie, a própria pessoa consente. A data do consentimento fica no cadastro.
+- **Eliminação**: Administração → Pessoas → **Apagar cadastro** remove nome, CPF e foto (o
+  histórico dos consultórios fica sem identificação). Também dá para apagar só a foto.
+- **Retenção automática** (opcional): `Portal:PeopleRetentionMonths` apaga quem não volta há N meses
+  (0 = guardar até apagar manualmente). Defina com o jurídico/DPO do prédio.
+- CPF aparece mascarado nos pedidos (***.456.789-**); inteiro só na Administração.
+- Na Ponte, a cópia local da foto é apagada após o cadastro. No AcessoFacial, a face sai da leitora
+  na saída e o visitante é revogado ao vencer (`VisitorExpirationJob`).
 - O Portal confere a foto pelo conteúdo (JPEG/PNG/WebP), não pela extensão.
 
 ## Mudança necessária no AcessoFacial
@@ -90,8 +137,8 @@ Cada consultório só vê o próprio chat, os próprios pedidos e os próprios p
 O AcessoFacial hoje só tem visitante **sem face** (QR, 1 quarto) e usuário permanente **com face
 sem validade**. O patch `docs/acessofacial-portaria.patch` acrescenta:
 
-- `api/portaria/visitors` (criar com foto + validade + catracas, status, passagens, revogar) —
-  rota própria, sem mexer nas telas existentes;
+- `api/portaria/visitors` (criar com foto + validade + leitoras, status, passagens, trocar leitoras,
+  revogar) — rota própria, sem mexer nas telas existentes;
 - `UserSyncService`: visitante **com foto** é cadastrado com face (o resto continua igual).
 
 Os 427 testes unitários do AcessoFacial passam com o patch. Aplicar:
@@ -102,7 +149,8 @@ git checkout -b portaria-visitante-face
 git am ../Portaria/docs/acessofacial-portaria.patch
 ```
 
-Crie no AcessoFacial um usuário de sistema para a Ponte (perfil **Reception** basta).
+Crie no AcessoFacial um usuário de sistema para a Ponte com perfil **Operator** (cadastra
+visitantes e também gerencia as leitoras pela tela de Catracas do Portal).
 
 ## Rodando em desenvolvimento
 
@@ -112,7 +160,8 @@ Requisitos: .NET 10 SDK, Node 20+, Python 3 (só para o AcessoFacial falso).
 # 1. front-end (gera src/Portaria.Portal/wwwroot)
 cd web && npm install && npm run build && cd ..
 
-# 2. AcessoFacial falso (cadastro fica pronto em 3 s; "entra" na catraca em 12 s)
+# 2. AcessoFacial falso (já vem com uma leitora de entrada e uma de saída; cadastro pronto
+#    em 3 s, "entra" 10 s depois e "sai" 10 s depois de ter a face na leitora de saída)
 python3 tools/fake_acessofacial.py 5005
 
 # 3. Portal — SQLite local, admin/admin12345 (appsettings.Development.json)
@@ -122,14 +171,16 @@ dotnet run --project src/Portaria.Portal          # http://localhost:5080
 cd src/Portaria.Bridge
 DOTNET_ENVIRONMENT=Development \
 AcessoFacial__BaseUrl=http://localhost:5005 AcessoFacial__Username=ponte AcessoFacial__Password=x \
-AcessoFacial__TurnstileControllerIds__0=11111111-1111-1111-1111-111111111111 \
 dotnet run
 ```
+
+Depois, em Administração → Catracas, use **Usar nesta portaria** nas duas leitoras do AcessoFacial
+falso (uma como Entrada, outra como Saída).
 
 Para mexer no front com recarga automática: `cd web && npm run dev` (http://localhost:5173, com
 proxy para o Portal). Nome com "sem rosto" no AcessoFacial falso simula a recusa do aparelho.
 
-Testes: `dotnet test` (17 testes, incluindo o fluxo completo Portal ↔ Ponte).
+Testes: `dotnet test` (29 testes: fluxo completo Portal ↔ Ponte, regras 1 e 2, CPF, catracas, permissões).
 
 ## Produção
 
@@ -143,7 +194,7 @@ cd web && npm ci && npm run build && cd ..
 dotnet publish src/Portaria.Portal -c Release -o /opt/portaria/portal
 ```
 
-Variáveis de ambiente (nunca versionar segredos):
+Variáveis de ambiente (nunca versionar segredos; `Push__Subject` precisa ser um e-mail real, porque o push do iPhone recusa `localhost`):
 
 ```
 ASPNETCORE_URLS=http://127.0.0.1:5080
@@ -180,8 +231,8 @@ dotnet publish src/Portaria.Bridge -c Release -o C:\Portaria\Bridge     # ou /op
 ```
 
 Edite o `appsettings.json` publicado (`Bridge:PortalUrl`, `Bridge:ApiKey`, `AcessoFacial:*`).
-Os Ids das catracas estão na tela de Controladores do AcessoFacial; na partida a Ponte confere
-e registra no log o nome de cada catraca configurada.
+As leitoras não são configuradas aqui: depois que a Ponte conectar, cadastre ou vincule as
+catracas em Administração → Catracas no Portal, marcando cada uma como Entrada ou Saída.
 
 - Windows: `sc create "Portaria Bridge" binPath= "C:\Portaria\Bridge\Portaria.Bridge.exe" start= auto`
 - Linux: unit do systemd com `Type=notify` e `ExecStart=/opt/portaria/bridge/Portaria.Bridge`

@@ -21,16 +21,48 @@ public static class BridgeHubRoutes
     public const string Report = "Report";
 }
 
-public enum BridgeCommandType
+/// <summary>Rotas HTTP da Ponte no Portal (autenticadas pelo cabeçalho <see cref="BridgeHubRoutes.KeyHeader"/>).</summary>
+public static class BridgeHttpRoutes
 {
-    /// <summary>Cadastrar a face nas catracas com validade.</summary>
-    RegisterVisitor = 1,
-    /// <summary>Cancelar o acesso (remover das catracas).</summary>
-    RevokeVisitor = 2,
+    /// <summary>
+    /// Foto da pessoa do pedido. A Ponte baixa ao RECEBER o comando e guarda localmente — assim
+    /// um pré-cadastro agendado para daqui a dias é cadastrado na hora certa mesmo sem internet.
+    /// A foto não vai dentro da mensagem do SignalR para não esbarrar no limite de tamanho.
+    /// </summary>
+    public static string Photo(Guid accessRequestId) => $"/api/bridge/requests/{accessRequestId}/photo";
 }
 
-/// <summary>Comando enviado pelo Portal. Fica guardado no Portal até a Ponte confirmar (Ack).
-/// Para RevokeVisitor, os campos de pessoa são só informativos.</summary>
+/// <summary>Regra de uso da face, definida por consultório.</summary>
+public enum AccessRule
+{
+    /// <summary>
+    /// Regra 1: a face vale para UMA entrada e UMA saída. Ao entrar, sai das leitoras de entrada
+    /// (não entra de novo); ao sair, é removida de todas.
+    /// </summary>
+    SingleUse = 1,
+
+    /// <summary>
+    /// Regra 2: a face vale para a entrada; a saída só abre depois que o consultório libera
+    /// (evita o paciente sair antes da hora). Ao sair, é removida de todas.
+    /// </summary>
+    ExitRelease = 2,
+}
+
+public enum BridgeCommandType
+{
+    /// <summary>Cadastrar a face nas leitoras com validade, conforme a regra.</summary>
+    RegisterVisitor = 1,
+    /// <summary>Cancelar o acesso (remover de todas as leitoras).</summary>
+    RevokeVisitor = 2,
+    /// <summary>Regra 2: o consultório liberou a saída — pôr a face nas leitoras de saída.</summary>
+    AllowExit = 3,
+}
+
+/// <summary>
+/// Comando enviado pelo Portal. Fica guardado no Portal até a Ponte confirmar (Ack).
+/// Para RevokeVisitor e AllowExit, os campos de pessoa são só informativos. As listas de
+/// leitoras vêm do cadastro de catracas do Portal no momento do envio.
+/// </summary>
 public sealed record BridgeCommand(
     Guid CommandId,
     BridgeCommandType Type,
@@ -40,33 +72,28 @@ public sealed record BridgeCommand(
     DateTime ValidFromUtc,
     DateTime ValidUntilUtc,
     bool HasPhoto,
-    string? Notes);
-
-/// <summary>Rotas HTTP da Ponte no Portal (autenticadas pelo cabeçalho <see cref="BridgeHubRoutes.KeyHeader"/>).</summary>
-public static class BridgeHttpRoutes
-{
-    /// <summary>
-    /// Foto do pedido. A Ponte baixa ao RECEBER o comando e guarda localmente — assim um
-    /// pré-cadastro agendado para daqui a dias é cadastrado na hora certa mesmo sem internet.
-    /// A foto não vai dentro da mensagem do SignalR para não esbarrar no limite de tamanho.
-    /// </summary>
-    public static string Photo(Guid accessRequestId) => $"/api/bridge/requests/{accessRequestId}/photo";
-}
+    string? Notes,
+    AccessRule Rule = AccessRule.SingleUse,
+    Guid[]? EntryControllerIds = null,
+    Guid[]? ExitControllerIds = null,
+    bool ExitAllowed = false);
 
 public enum BridgeReportKind
 {
     /// <summary>Recebido e guardado na Ponte; aguardando o horário (pré-cadastro).</summary>
     Scheduled = 1,
-    /// <summary>Enviado ao servidor facial; sincronizando com as catracas.</summary>
+    /// <summary>Enviado ao servidor facial; sincronizando com as leitoras.</summary>
     Registering = 2,
-    /// <summary>Face cadastrada em todas as catracas.</summary>
+    /// <summary>Face cadastrada em todas as leitoras.</summary>
     Registered = 3,
     /// <summary>Falha permanente (ex.: foto sem rosto). Message traz o motivo.</summary>
     Failed = 4,
-    /// <summary>Acesso removido das catracas.</summary>
+    /// <summary>Acesso removido das leitoras.</summary>
     Revoked = 5,
-    /// <summary>A pessoa passou na catraca. OccurredAtUtc = horário da passagem.</summary>
+    /// <summary>A pessoa passou na leitora de ENTRADA. OccurredAtUtc = horário da passagem.</summary>
     Entered = 6,
+    /// <summary>A pessoa passou na leitora de SAÍDA. A face já foi removida.</summary>
+    Exited = 7,
 }
 
 /// <summary>Relatório da Ponte sobre um pedido. Reenviado até o Portal aceitar.</summary>
@@ -76,4 +103,34 @@ public sealed record BridgeReport(
     BridgeReportKind Kind,
     string? Message,
     DateTime OccurredAtUtc,
-    string? Where = null);
+    string? Where = null,
+    Guid? ControllerId = null);
+
+// ------------------------------------------------------------------ gestão das catracas (RPC)
+
+/// <summary>
+/// Chamadas que o Portal faz à Ponte e esperam resposta na hora (tela de Catracas do admin).
+/// A Ponte repassa ao AcessoFacial (rotas api/controllers) com o usuário de sistema dela.
+/// </summary>
+public static class BridgeRpc
+{
+    public const string ListTurnstiles = "ListTurnstiles";
+    public const string SaveTurnstile = "SaveTurnstile";
+    public const string DeleteTurnstile = "DeleteTurnstile";
+    public const string TestTurnstile = "TestTurnstile";
+}
+
+/// <summary>Leitora como o AcessoFacial a conhece, com o estado de conexão.</summary>
+public sealed record RemoteTurnstile(
+    Guid Id, string Name, string IpAddress, int Port, string SerialNumber,
+    bool Online, DateTime? LastSeenUtc, string? LastError);
+
+/// <summary>Criar (Id nulo) ou editar uma leitora no AcessoFacial. Senha vazia = manter/usar a padrão.</summary>
+public sealed record SaveTurnstileRequest(
+    Guid? Id, string Name, string IpAddress, int Port, string SerialNumber, string? Password);
+
+public sealed record RpcResult<T>(bool Ok, string? Error, T? Value)
+{
+    public static RpcResult<T> Success(T value) => new(true, null, value);
+    public static RpcResult<T> Fail(string error) => new(false, error, default);
+}

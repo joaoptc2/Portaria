@@ -16,15 +16,17 @@ public sealed class PortalLink : BackgroundService
     private readonly LocalStore _store;
     private readonly HttpClient _http;
     private readonly ILogger<PortalLink> _logger;
+    private readonly IAcessoFacial _facial;
     private readonly HubConnection _hub;
     private readonly SemaphoreSlim _flushSignal = new(0);
 
-    public PortalLink(IOptions<BridgeSettings> options, LocalStore store, IHttpClientFactory httpFactory,
+    public PortalLink(IOptions<BridgeSettings> options, LocalStore store, IHttpClientFactory httpFactory, IAcessoFacial facial,
         ILogger<PortalLink> logger, Func<HttpMessageHandler>? handlerFactory = null)
     {
         _o = options.Value;
         _store = store;
         _logger = logger;
+        _facial = facial;
         _http = httpFactory.CreateClient(nameof(PortalLink));
         _http.BaseAddress = new Uri(_o.PortalUrl.TrimEnd('/') + "/");
         _http.DefaultRequestHeaders.Add(BridgeHubRoutes.KeyHeader, _o.ApiKey);
@@ -46,6 +48,13 @@ public sealed class PortalLink : BackgroundService
         // O tratamento roda fora do laço de recepção do SignalR: esperar uma chamada ao Portal
         // DENTRO do handler travaria o laço (a resposta só seria lida depois do handler terminar).
         _hub.On<BridgeCommand>(BridgeHubRoutes.ReceiveCommand, cmd => { _ = Task.Run(() => OnCommandAsync(cmd)); });
+
+        // Gestão das leitoras pela tela de Catracas do Portal: chamadas com resposta. Não chamam
+        // o Portal de volta, então podem rodar direto no handler.
+        _hub.On(BridgeRpc.ListTurnstiles, () => Rpc(ct => _facial.ListTurnstilesAsync(ct)));
+        _hub.On<SaveTurnstileRequest, RpcResult<RemoteTurnstile>>(BridgeRpc.SaveTurnstile, r => Rpc(ct => _facial.SaveTurnstileAsync(r, ct)));
+        _hub.On<Guid, RpcResult<bool>>(BridgeRpc.DeleteTurnstile, id => Rpc(async ct => { await _facial.DeleteTurnstileAsync(id, ct); return true; }));
+        _hub.On<Guid, RpcResult<string>>(BridgeRpc.TestTurnstile, id => Rpc(ct => _facial.TestTurnstileAsync(id, ct)));
         _hub.Reconnected += _ => { _logger.LogInformation("Reconectado ao Portal."); Kick(); return Task.CompletedTask; };
         _hub.Reconnecting += ex => { _logger.LogWarning("Conexão com o Portal caiu ({Reason}); reconectando…", ex?.Message); return Task.CompletedTask; };
     }
@@ -104,6 +113,18 @@ public sealed class PortalLink : BackgroundService
         {
             await _hub.InvokeAsync(BridgeHubRoutes.Report, report, ct);
             _store.RemoveReport(report.ReportId);
+        }
+    }
+
+    private async Task<RpcResult<T>> Rpc<T>(Func<CancellationToken, Task<T>> action)
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(18));
+        try { return RpcResult<T>.Success(await action(cts.Token)); }
+        catch (AcessoFacialRejectedException ex) { return RpcResult<T>.Fail(ex.Message); }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Chamada de gestão das leitoras falhou.");
+            return RpcResult<T>.Fail("O servidor facial (AcessoFacial) não respondeu: " + ex.Message);
         }
     }
 
